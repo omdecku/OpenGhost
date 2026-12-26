@@ -1657,6 +1657,55 @@ function loadRendererScript(file, sandbox) {
   assert.equal(chat.heldForMessage(turn2, 'glob'), true, 'Send now must hold queued glob');
  });
 
+ await check('all-seams integration: AgentLine.deed, AgentTools.describe, Rules asClaude/fromClaude, AutoJudge red-line', () => {
+  const sb = { window: {}, console, Set, Map, RegExp, Date, JSON, Math, Number, String, Boolean, Array, Object, Error, Promise };
+  sb.window = sb;
+  sb.I18n = { t: k => k };
+  sb.openghost = { platform: process.platform, tools: {} };
+  loadRendererScript('agent-tools.js', sb);
+  sb.AgentTools = sb.window.AgentTools;
+  loadRendererScript('agent-line.js', sb);
+  sb.AgentLine = sb.window.AgentLine;
+  loadRendererScript('rules.js', sb);
+  sb.Rules = sb.window.Rules;
+  loadRendererScript('auto-judge.js', sb);
+  sb.AutoJudge = sb.window.AutoJudge;
+
+  // AgentLine.deed & AgentTools.describe
+  const deedGrep = sb.AgentLine.deed('grep', { pattern: 'needle' }, root);
+  const deedGlob = sb.AgentLine.deed('glob', { pattern: '*.js' }, root);
+  assert.ok(deedGrep && deedGrep.verb && deedGrep.what.includes('needle'));
+  assert.ok(deedGlob && deedGlob.verb && deedGlob.what.includes('*.js'));
+  const descGrep = sb.AgentTools.describe('grep', { pattern: 'needle', path: '.env' }, root);
+  assert.equal(descGrep.kind, 'file');
+  assert.equal(descGrep.effect, 'read');
+  assert.match(descGrep.quote, /needle/);
+
+  // Rules.asClaude / fromClaude round-trip for grep & glob
+  const ccGrep = sb.Rules.asClaude('grep', { pattern: 'foo', path: 'src', include: '*.js', output_mode: 'files', limit: 25, case_sensitive: false, context: 2, literal: true });
+  assert.equal(ccGrep.tool_name, 'Grep');
+  assert.equal(ccGrep.tool_input.output_mode, 'files_with_matches');
+  assert.equal(ccGrep.tool_input.glob, '*.js');
+  assert.equal(ccGrep.tool_input.head_limit, 25);
+  assert.equal(ccGrep.tool_input['-i'], true);
+  assert.equal(ccGrep.tool_input['-C'], 2);
+  const backGrep = sb.Rules.fromClaude('grep', { ...ccGrep.tool_input, path: 'safe' }, { pattern: 'foo', path: 'src' });
+  assert.equal(backGrep.path, 'safe');
+  assert.equal(backGrep.output_mode, 'files');
+  assert.equal(backGrep.include, '*.js');
+  assert.equal(backGrep.limit, 25);
+  assert.equal(backGrep.case_sensitive, false);
+  const ccGlob = sb.Rules.asClaude('glob', { pattern: '**/*.ts', path: 'src', hidden: true, no_ignore: true, limit: 50 });
+  assert.equal(ccGlob.tool_name, 'Glob');
+  const backGlob = sb.Rules.fromClaude('glob', { ...ccGlob.tool_input, pattern: 'src/*.ts' }, { pattern: '**/*.ts' });
+  assert.equal(backGlob.pattern, 'src/*.ts');
+  assert.equal(backGlob.hidden, true);
+
+  // AutoJudge fails closed (hard red-line) for grep/glob so protected paths in Auto mode always ask the user.
+  assert.equal(sb.AutoJudge.isHardRedLine('grep', { pattern: 'x', path: '.env' }, { cwd: root }), true);
+  assert.equal(sb.AutoJudge.isHardRedLine('glob', { pattern: '*', path: '.git' }, { cwd: root }), true);
+ });
+
  console.log(`search-tools: ${passed} passed, ${failed} failed${skipped ? `, ${skipped} skipped (rg not in PATH)` : ''}`);
  if (failed) process.exit(1);
 })();
