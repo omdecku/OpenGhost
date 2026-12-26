@@ -456,54 +456,72 @@ function evalTextCondition(condition, value) {
  }
 }
 
-function extractDenyPolicy(rules, cwd, action = '', { risky = false } = {}) {
+const GATE_ACTIONS = new Set(['ask', 'command', 'http', 'prompt', 'check', 'stop']);
+
+function extractDenyPolicy(rules, cwd, action = '', { risky = false, target = '' } = {}) {
  const folders = [];
  let all = false, unsupported = false;
  for (const rule of Array.isArray(rules) ? rules : []) {
   if (!rule || rule.on === false) continue;
   if (rule.event !== 'PreToolUse' && rule.event !== 'PermissionRequest') continue;
-  if (!Array.isArray(rule.then) || !rule.then.some(item => item && item.type === 'deny')) continue;
+  if (!Array.isArray(rule.then)) continue;
+  const hasDeny = rule.then.some(item => item && item.type === 'deny');
+  const hasGate = !hasDeny && rule.then.some(item => item && GATE_ACTIONS.has(item.type));
+  if (!hasDeny && !hasGate) continue;
   if (rule.matcher && !ruleMatchesTools(rule.matcher, action)) continue;
   const cc = ccIfMatch(rule.ccIf, action);
   if (!cc.applies) continue;
   if (cc.unsupported) { unsupported = true; continue; }
   const conditions = Array.isArray(rule.if) ? rule.if : [];
-  if (!conditions.length) { all = true; continue; }
-  let current = null, usable = true, inapplicable = false, matchedNonPath = false;
+  if (!conditions.length) {
+   if (hasDeny) all = true;
+   continue;
+  }
+  let current = null, usable = true, inapplicable = false, matchedNonPath = false, hasPath = false;
   for (const condition of conditions) {
-   if (!condition || !condition.field) { usable = false; break; }
+   if (!condition || !condition.field) { usable = false; continue; }
    if (condition.field === 'tool') {
     const res = evalTextCondition(condition, action);
-    if (!res.ok) { usable = false; break; }
+    if (!res.ok) { usable = false; continue; }
     if (!res.match) { inapplicable = true; break; }
     matchedNonPath = true;
     continue;
    }
    if (condition.field === 'risky') {
     const res = evalTextCondition(condition, risky ? 'true' : 'false');
-    if (!res.ok) { usable = false; break; }
+    if (!res.ok) { usable = false; continue; }
     if (!res.match) { inapplicable = true; break; }
     matchedNonPath = true;
     continue;
    }
    if (ABSENT_SEARCH_FIELDS.has(condition.field)) {
     const res = evalTextCondition(condition, '');
-    if (!res.ok) { usable = false; break; }
+    if (!res.ok) { usable = false; continue; }
     if (!res.match) { inapplicable = true; break; }
     matchedNonPath = true;
     continue;
    }
-   if (condition.field !== 'path' || condition.op !== 'inFolder') { usable = false; break; }
+   if (condition.field === 'path') hasPath = true;
+   if (condition.field !== 'path' || condition.op !== 'inFolder') { usable = false; continue; }
    const folder = ruleFolderValue(condition.value, cwd);
-   if (!folder) { usable = false; break; }
+   if (!folder) { usable = false; continue; }
    if (!current) current = folder;
    else if (folderInside(folder, current)) current = folder;
-   else if (!folderInside(current, folder)) { usable = false; break; }
+   else if (!folderInside(current, folder)) { usable = false; continue; }
   }
   if (inapplicable) continue;
-  if (usable && current) folders.push(current);
-  else if (usable && matchedNonPath) all = true;
-  else if (!usable) unsupported = true;
+  if (hasDeny) {
+   if (usable && current) folders.push(current);
+   else if (usable && matchedNonPath) all = true;
+   else if (!usable) unsupported = true;
+  } else {
+   if (!hasPath && usable) continue;
+   if (usable && current) {
+    if (!target || !folderInside(target, current)) folders.push(current);
+   } else {
+    unsupported = true;
+   }
+  }
  }
  const byKey = new Map();
  for (const folder of folders) {
@@ -604,14 +622,21 @@ const CANCELLED_SEARCH = Object.freeze({ text: '(Search cancelled.)', status: 'c
 
 async function searchTarget(cwd, given, action) {
  const full = resolvePath(cwd, searchPathArg(given.path));
- let risky = isProtectedPath(full);
- if (!risky) {
-  try {
-   const real = physical(full), root = physical(resolvePath(cwd, '.'));
-   risky = isProtectedPath(real) || (!!root && !within(pathKey(real), pathKey(root)));
-  } catch { risky = true; }
+ const logicalRoot = resolvePath(cwd, '.');
+ const logicalInside = within(pathKey(full), pathKey(logicalRoot));
+ let real = '', rootReal = '', realError = false;
+ try {
+  real = physical(full);
+  rootReal = physical(logicalRoot);
+ } catch { realError = true; }
+ if (logicalInside && (realError || (rootReal && !within(pathKey(real), pathKey(rootReal))))) {
+  return { error: 'This path links outside the project folder. Pass the target path directly instead.' };
  }
- const scope = searchScope(cwd, action, { risky });
+ if (Search.isProtectedTarget(full, logicalRoot, { physical, within, pathKey })) {
+  return { error: 'Protected paths cannot be searched.' };
+ }
+ const risky = realError || !logicalInside || (!!rootReal && !within(pathKey(real), pathKey(rootReal)));
+ const scope = searchScope(cwd, action, { risky, target: full });
  if (!Search.withinScope(full, scope, { physical, within, pathKey })) {
   return { error: 'This path is outside the allowed search scope.' };
  }

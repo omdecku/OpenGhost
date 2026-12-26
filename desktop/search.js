@@ -212,6 +212,30 @@ function insideFold(file, root) {
  return rel.split(path.sep)[0] !== '..';
 }
 
+const foldSegment = name => (POSIX_CASE_FOLD ? String(name || '').toLowerCase() : String(name || ''));
+
+function isProtectedTarget(targetPath, cwd, ctx) {
+ if (!targetPath) return false;
+ const check = (target, base) => {
+  if (base && inside(ctx, target, base)) {
+   const rel = relPosix(base, target);
+   return !!rel && isProtectedPath(rel);
+  }
+  return isProtectedPath(target);
+ };
+ if (check(targetPath, cwd)) return true;
+ if (typeof ctx?.physical === 'function') {
+  try {
+   const realTarget = ctx.physical(targetPath);
+   if (realTarget && keyOf(ctx, realTarget) !== keyOf(ctx, targetPath)) {
+    const realBase = cwd ? ctx.physical(cwd) : '';
+    if (check(realTarget, realBase)) return true;
+   }
+  } catch { return true; }
+ }
+ return false;
+}
+
 function withinScope(file, scope, ctx) {
  if (!scope) return true;
  if (scope.denyAll) return false;
@@ -232,7 +256,7 @@ function withinScope(file, scope, ctx) {
    if (!inside(ctx, form, chatsRoot)) continue;
    const rel = path.relative(path.resolve(chatsRoot), form);
    const first = rel.split(path.sep)[0];
-   if (!rel || !scope.ownChat || first.toLowerCase() !== String(scope.ownChat).toLowerCase()) return false;
+   if (!rel || !scope.ownChat || foldSegment(first) !== foldSegment(scope.ownChat)) return false;
   }
  }
  return true;
@@ -241,13 +265,16 @@ function withinScope(file, scope, ctx) {
 function isHeavyRel(rel, ctx) {
  const heavy = ctx?.HEAVY;
  if (!heavy || !rel) return false;
- for (const part of posix(rel).split('/')) if (heavy.has(part)) return true;
+ const parts = posix(rel).split('/');
+ for (let i = 0; i < parts.length - 1; i += 1) {
+  if (heavy.has(POSIX_CASE_FOLD ? parts[i].toLowerCase() : parts[i])) return true;
+ }
  return false;
 }
 
 function isAllowedFile(abs, relTarget, ctx) {
  if (!withinScope(abs, ctx.scope, ctx)) return false;
- if (!ctx.targetFile && isProtectedPath(`/${posix(relTarget)}`)) return false;
+ if (isProtectedPath(`/${posix(relTarget)}`)) return false;
  if (isHeavyRel(relTarget, ctx)) return false;
  return true;
 }
@@ -283,7 +310,7 @@ function systemExcludeGlobs(targetDir, ctx) {
  const excludeTree = (flag, pattern) => globs.push(flag, '!' + pattern, flag, '!' + pattern + '/**');
  // Never emit positive globs here: any positive --glob/--iglob switches rg to whitelist-only mode
  // and hides every other file in targetDir (while also overriding .gitignore/--hidden).
- const ownChat = scope.ownChat ? String(scope.ownChat).toLowerCase() : '';
+ const ownChat = scope.ownChat ? foldSegment(scope.ownChat) : '';
  for (const { rel, escaped: chat } of relativeRoots([scope.chatsRoot, scope.chatsRootReal])) {
   if (!ownChat) {
    excludeTree(globFlag, chat);
@@ -291,7 +318,7 @@ function systemExcludeGlobs(targetDir, ctx) {
   }
   try {
    for (const entry of fs.readdirSync(path.resolve(targetDir, rel), { withFileTypes: true })) {
-    if (entry.name.toLowerCase() === ownChat) continue;
+    if (foldSegment(entry.name) === ownChat) continue;
     excludeTree(globFlag, chat + '/' + escapeGlob(entry.name));
    }
   } catch (error) {
@@ -301,10 +328,8 @@ function systemExcludeGlobs(targetDir, ctx) {
  for (const { escaped: folder } of relativeRoots([scope.privateRoot, scope.privateRootReal])) excludeTree(globFlag, folder);
  for (const { escaped: folder } of relativeRoots([...(scope.denyFolders || []), ...(scope.denyFoldersReal || [])])) excludeTree('--iglob', folder);
  for (const dir of ctx.HEAVY || []) globs.push(globFlag, '!**/' + dir + '/**');
- if (!ctx.targetFile) {
-  for (const seg of PROTECTED_SEGMENTS) excludeTree('--iglob', '**/' + seg);
-  for (const suffix of PROTECTED_SUFFIXES) globs.push('--iglob', '!**/' + suffix);
- }
+ for (const seg of PROTECTED_SEGMENTS) excludeTree('--iglob', '**/' + seg);
+ for (const suffix of PROTECTED_SUFFIXES) globs.push('--iglob', '!**/' + suffix);
  return globs;
 }
 
@@ -758,6 +783,9 @@ async function grepFiles(params = {}, ctx = {}) {
  }
  const targetDir = ctx.targetDir || ctx.cwd || process.cwd();
  const base = { ...ctx, targetDir };
+ if (isProtectedTarget(base.targetFile || base.targetDir, base.cwd, base)) {
+  return { error: 'Protected paths cannot be searched.', status: 'error', reason: 'protected' };
+ }
  if (base.signal?.aborted) {
   return formatGrep([], norm, { hasMore: false, cancelled: true, timedOut: false, incomplete: false }, DEFAULTS.maxOutputBytes);
  }
@@ -855,6 +883,9 @@ async function globFiles(params = {}, ctx = {}) {
  }
  const targetDir = ctx.targetDir || ctx.cwd || process.cwd();
  const base = { ...ctx, targetDir };
+ if (isProtectedTarget(base.targetFile || base.targetDir, base.cwd, base)) {
+  return { error: 'Protected paths cannot be searched.', status: 'error', reason: 'protected' };
+ }
  if (base.signal?.aborted) {
   return formatGlob([], norm, { hasMore: false, cancelled: true, timedOut: false, incomplete: false }, DEFAULTS.maxOutputBytes);
  }
@@ -971,6 +1002,7 @@ module.exports = {
  TYPE_ALIASES,
  PROTECTED_PATH,
  isProtectedPath,
+ isProtectedTarget,
  withinScope,
  findRipgrep,
  parseRgJsonLine,

@@ -16,7 +16,7 @@ const Search = require(path.join(root, 'desktop', 'search.js'));
 const RulesMain = require(path.join(root, 'desktop', 'rules.js'));
 
 const HEAVY = new Set(['node_modules', '.git', 'dist', 'build']);
-let passed = 0, failed = 0;
+let passed = 0, failed = 0, skipped = 0;
 
 async function check(name, fn) {
  try {
@@ -57,7 +57,11 @@ function loadRendererScript(file, sandbox) {
 
 (async () => {
  const rg = await Search.findRipgrep();
- assert.ok(rg, 'ripgrep (rg) must be available on this machine to run search-tools tests');
+ const mockRg = rg || 'mock-rg';
+ async function checkRg(name, fn) {
+  if (!rg) { skipped += 1; return; }
+  return check(name, fn);
+ }
 
  // Inspect rg itself: a renderer or post-filter hiding a forbidden hit cannot satisfy these checks.
  function rawPaths(engine, ctx, expected = ['ok.js']) {
@@ -98,7 +102,12 @@ function loadRendererScript(file, sandbox) {
    }, delay);
    return child;
   };
-  return searchModule(process.platform, spawn);
+  const mod = searchModule(process.platform, spawn);
+  return {
+   ...mod,
+   grepFiles: (params, ctx = {}) => mod.grepFiles(params, Object.prototype.hasOwnProperty.call(ctx, 'rgPath') ? ctx : { ...ctx, rgPath: mockRg }),
+   globFiles: (params, ctx = {}) => mod.globFiles(params, Object.prototype.hasOwnProperty.call(ctx, 'rgPath') ? ctx : { ...ctx, rgPath: mockRg }),
+  };
  }
 
  function sizedBuffer(size, marker) {
@@ -134,7 +143,7 @@ function loadRendererScript(file, sandbox) {
   };
  }
 
- await check('rg excludes physical and logical subtrees through a junction or symlink root', async () => {
+ await checkRg('rg excludes physical and logical subtrees through a junction or symlink root', async () => {
   const dir = makeTempTree({ 'real/ok.js': 'FIXTURE', 'real/restricted/a.js': 'FIXTURE', 'real/local/b.js': 'FIXTURE',
    'real/store/c.js': 'FIXTURE', 'real/chats/other/d.js': 'FIXTURE' });
   try {
@@ -149,7 +158,7 @@ function loadRendererScript(file, sandbox) {
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
  });
 
- await check('rg projects both root spellings before traversal with a simulated physical root', async () => {
+ await checkRg('rg projects both root spellings before traversal with a simulated physical root', async () => {
   const dir = makeTempTree({ 'ok.js': 'FIXTURE', 'local/a.js': 'FIXTURE', 'restricted/b.js': 'FIXTURE',
    'store/c.js': 'FIXTURE', 'chats/other/d.js': 'FIXTURE' });
   try {
@@ -163,14 +172,14 @@ function loadRendererScript(file, sandbox) {
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
  });
 
- await check('Linux rg exclusions fold protected names even with hidden and no_ignore', () => {
+ await checkRg('Linux rg exclusions fold protected names even with hidden and no_ignore', () => {
   const dir = makeTempTree({ '.ENV': 'FIXTURE', '.SsH/config': 'FIXTURE', 'cert.PeM': 'FIXTURE',
    'CrEdEnTiAlS.json': 'FIXTURE', 'ok.js': 'FIXTURE' });
   try { rawPaths(searchModule('linux'), baseCtx(dir)); }
   finally { fs.rmSync(dir, { recursive: true, force: true }); }
  });
 
- await check('own-chat access keeps sibling files visible and never reopens denied or protected descendants', async () => {
+ await checkRg('own-chat access keeps sibling files visible and never reopens denied or protected descendants', async () => {
   const dir = makeTempTree({
    'outside.js': 'FIXTURE',
    'chats/stray.js': 'FIXTURE',
@@ -205,7 +214,7 @@ function loadRendererScript(file, sandbox) {
    const output = mixed ? bytes + '\n' + match({ text: 'ok.js' }) : bytes;
    const engine = searchModule(process.platform, () => childProcess.spawn(process.execPath,
     ['-e', 'process.stdout.write(' + JSON.stringify(output) + ')'], { windowsHide: true }));
-   const result = await engine.grepFiles({ pattern: 'FIXTURE' }, baseCtx(root, { rgPath: rg }));
+   const result = await engine.grepFiles({ pattern: 'FIXTURE' }, baseCtx(root, { rgPath: mockRg }));
    assert.equal(result.status, 'partial');
    assert.equal(result.incomplete, true);
    assert.equal(result.empty, false);
@@ -243,7 +252,7 @@ function loadRendererScript(file, sandbox) {
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
  });
 
- await check('grep content, files, count, literal, case_sensitive, type, multiline, context', async () => {
+ await checkRg('grep content, files, count, literal, case_sensitive, type, multiline, context', async () => {
   const dir = makeTempTree({
    'src/app.js': 'line1\nconst FooBar = 1;\nline3\nmulti(\n  arg1\n);\n',
    'src/readme.md': 'const foobar = 2;\n',
@@ -286,7 +295,7 @@ function loadRendererScript(file, sandbox) {
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
  });
 
- await check('protected paths and user --glob .env* cannot leak secrets', async () => {
+ await checkRg('protected paths and user --glob .env* cannot leak secrets', async () => {
   const dir = makeTempTree({
    '.env': 'SECRET_TOKEN=topsecret\n',
    '.env.local': 'SECRET_TOKEN=local\n',
@@ -310,7 +319,7 @@ function loadRendererScript(file, sandbox) {
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
  });
 
- await check('A2: deny folder named ..foo inside targetDir is excluded in rg args AND post-filter', async () => {
+ await checkRg('A2: deny folder named ..foo inside targetDir is excluded in rg args AND post-filter', async () => {
   const dir = makeTempTree({
    '..secret/a.js': 'NEEDLE_A2\n',
    'normal/b.js': 'NEEDLE_A2\n',
@@ -333,7 +342,7 @@ function loadRendererScript(file, sandbox) {
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
  });
 
- await check('A4 & A7: byte cap aligns shown/hasMore and never fakes total when partial', async () => {
+ await checkRg('A4 & A7: byte cap aligns shown/hasMore and never fakes total when partial', async () => {
   const files = {};
   for (let i = 0; i < 80; i++) files[`dir/file_${String(i).padStart(3, '0')}_with_long_name_for_budget.js`] = `hit ${i}\n`;
   const dir = makeTempTree(files);
@@ -423,7 +432,7 @@ function loadRendererScript(file, sandbox) {
   assert.equal(outEmpty.meta.worked, true);
  });
 
- await check('F1: positive pattern/include never overrides .gitignore, hidden, or --type', async () => {
+ await checkRg('F1: positive pattern/include never overrides .gitignore, hidden, or --type', async () => {
   const dir = makeTempTree({
    '.git/HEAD': 'ref: refs/heads/main\n',
    '.gitignore': 'ignored.txt\n',
@@ -458,7 +467,7 @@ function loadRendererScript(file, sandbox) {
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
  });
 
- await check('F2, F3, F5, A2: 32 KiB cap on 1st match, invalid glob error, non-UTF-8 line, privateRoot exclude', async () => {
+ await checkRg('F2, F3, F5, A2: 32 KiB cap on 1st match, invalid glob error, non-UTF-8 line, privateRoot exclude', async () => {
   const bigCJK = '漢'.repeat(1800);
   const dir = makeTempTree({
    'cjk.txt': `${bigCJK}\n${bigCJK}\n${bigCJK}\nNEEDLE_F2 ${bigCJK}\n${bigCJK}\n${bigCJK}\n${bigCJK}\n`,
@@ -504,11 +513,13 @@ function loadRendererScript(file, sandbox) {
 
   const dir = makeTempTree({ 'script.ps1': 'Write-Host "PS1_HIT"\n', 'app.js': 'console.log("PS1_HIT");\n' });
   try {
-   const psRes = await Search.grepFiles({ pattern: 'PS1_HIT', type: 'ps1' }, baseCtx(dir));
-   assert.equal(psRes.status, 'ok');
-   assert.equal(psRes.shown, 1);
-   assert.match(psRes.text, /script\.ps1/);
-   assert.doesNotMatch(psRes.text, /app\.js/);
+   if (rg) {
+    const psRes = await Search.grepFiles({ pattern: 'PS1_HIT', type: 'ps1' }, baseCtx(dir));
+    assert.equal(psRes.status, 'ok');
+    assert.equal(psRes.shown, 1);
+    assert.match(psRes.text, /script\.ps1/);
+    assert.doesNotMatch(psRes.text, /app\.js/);
+   }
 
    // Unexpected non-0/1/2 exit code returns error, not status:ok
    const badExit = await Search.grepFiles({ pattern: 'x' }, baseCtx(dir, { rgPath: process.execPath }));
@@ -525,60 +536,64 @@ function loadRendererScript(file, sandbox) {
   fs.writeFileSync(path.join(secretProj, '.env'), 'TOKEN_P1=topsecret\n');
   fs.writeFileSync(path.join(secretProj, 'cert.pem'), 'TOKEN_P1=pem\n');
   try {
-   const gr = await Search.grepFiles({ pattern: 'TOKEN_P1' }, baseCtx(secretProj, { targetIsProtected: true }));
-   assert.equal(gr.status, 'ok');
-   assert.equal(gr.shown, 1);
-   assert.match(gr.text, /ok\.txt/);
-   assert.doesNotMatch(gr.text, /\.env|cert\.pem|topsecret/);
+   if (rg) {
+    const gr = await Search.grepFiles({ pattern: 'TOKEN_P1' }, baseCtx(secretProj, { targetIsProtected: true }));
+    assert.equal(gr.status, 'ok');
+    assert.equal(gr.shown, 1);
+    assert.match(gr.text, /ok\.txt/);
+    assert.doesNotMatch(gr.text, /\.env|cert\.pem|topsecret/);
 
-   const gl = await Search.globFiles({ pattern: '*', hidden: true, no_ignore: true }, baseCtx(secretProj, { targetIsProtected: true }));
-   assert.equal(gl.shown, 1);
-   assert.match(gl.text, /ok\.txt/);
-   assert.doesNotMatch(gl.text, /\.env|cert\.pem/);
+    const gl = await Search.globFiles({ pattern: '*', hidden: true, no_ignore: true }, baseCtx(secretProj, { targetIsProtected: true }));
+    assert.equal(gl.shown, 1);
+    assert.match(gl.text, /ok\.txt/);
+    assert.doesNotMatch(gl.text, /\.env|cert\.pem/);
+   }
   } finally { fs.rmSync(outer, { recursive: true, force: true }); }
 
   // P2: deny folder with "!" in name must not break rg glob parser
-  const bangDir = makeTempTree({ 'x!y/a.js': 'BANG_HIT\n', 'ok/b.js': 'BANG_HIT\n' });
-  try {
-   const scope = { denyFolders: [path.join(bangDir, 'x!y')], denyFoldersReal: [path.join(bangDir, 'x!y')], denyAll: false, denyUnsupported: false };
-   const gr = await Search.grepFiles({ pattern: 'BANG_HIT' }, baseCtx(bangDir, { scope }));
-   assert.equal(gr.status, 'ok');
-   assert.equal(gr.shown, 1);
-   assert.match(gr.text, /ok\/b\.js/);
-   const gl = await Search.globFiles({ pattern: '**/*.js' }, baseCtx(bangDir, { scope }));
-   assert.equal(gl.status, 'ok');
-   assert.equal(gl.shown, 1);
-   assert.match(gl.text, /ok\/b\.js/);
-  } finally { fs.rmSync(bangDir, { recursive: true, force: true }); }
+  if (rg) {
+   const bangDir = makeTempTree({ 'x!y/a.js': 'BANG_HIT\n', 'ok/b.js': 'BANG_HIT\n' });
+   try {
+    const scope = { denyFolders: [path.join(bangDir, 'x!y')], denyFoldersReal: [path.join(bangDir, 'x!y')], denyAll: false, denyUnsupported: false };
+    const gr = await Search.grepFiles({ pattern: 'BANG_HIT' }, baseCtx(bangDir, { scope }));
+    assert.equal(gr.status, 'ok');
+    assert.equal(gr.shown, 1);
+    assert.match(gr.text, /ok\/b\.js/);
+    const gl = await Search.globFiles({ pattern: '**/*.js' }, baseCtx(bangDir, { scope }));
+    assert.equal(gl.status, 'ok');
+    assert.equal(gl.shown, 1);
+    assert.match(gl.text, /ok\/b\.js/);
+   } finally { fs.rmSync(bangDir, { recursive: true, force: true }); }
 
-  // P2: explicit file respects --type (app.js with type=py -> 0 matches)
-  const typeDir = makeTempTree({ 'src/app.js': 'status:ok\n', 'src/other.py': 'status:ok\n' });
-  try {
-   const res = await Search.grepFiles({ pattern: 'status:ok', type: 'py' }, baseCtx(path.join(typeDir, 'src'), { cwd: typeDir, targetFile: path.join(typeDir, 'src', 'app.js') }));
-   assert.equal(res.status, 'ok');
-   assert.equal(res.shown, 0);
-  } finally { fs.rmSync(typeDir, { recursive: true, force: true }); }
+   // P2: explicit file respects --type (app.js with type=py -> 0 matches)
+   const typeDir = makeTempTree({ 'src/app.js': 'status:ok\n', 'src/other.py': 'status:ok\n' });
+   try {
+    const res = await Search.grepFiles({ pattern: 'status:ok', type: 'py' }, baseCtx(path.join(typeDir, 'src'), { cwd: typeDir, targetFile: path.join(typeDir, 'src', 'app.js') }));
+    assert.equal(res.status, 'ok');
+    assert.equal(res.shown, 0);
+   } finally { fs.rmSync(typeDir, { recursive: true, force: true }); }
 
-  // P3: single long path in glob must not claim hasMore=true
-  const longRel = Array.from({ length: 6 }, (_, i) => `d${i}_${'x'.repeat(150)}`).join('/') + '.js';
-  const longDir = makeTempTree({ [longRel]: 'x\n' });
-  try {
-   const gl = await Search.globFiles({ pattern: '**/*.js' }, baseCtx(longDir, { maxOutputBytes: 1024 }));
-   assert.equal(gl.shown, 1);
-   assert.equal(gl.truncated, true);
-   assert.equal(gl.hasMore, false);
-   assert.doesNotMatch(gl.text, /more files exist/i);
-  } finally { fs.rmSync(longDir, { recursive: true, force: true }); }
+   // P3: single long path in glob must not claim hasMore=true
+   const longRel = Array.from({ length: 6 }, (_, i) => `d${i}_${'x'.repeat(150)}`).join('/') + '.js';
+   const longDir = makeTempTree({ [longRel]: 'x\n' });
+   try {
+    const gl = await Search.globFiles({ pattern: '**/*.js' }, baseCtx(longDir, { maxOutputBytes: 1024 }));
+    assert.equal(gl.shown, 1);
+    assert.equal(gl.truncated, true);
+    assert.equal(gl.hasMore, false);
+    assert.doesNotMatch(gl.text, /more files exist/i);
+   } finally { fs.rmSync(longDir, { recursive: true, force: true }); }
 
-  // P3: brace glob with wildcards + limit:null uses default limit
-  const braceDir = makeTempTree({ 'agent-line.js': 'hit1\nhit2\n', 'other.txt': 'hit3\n' });
-  try {
-   const gl = await Search.globFiles({ pattern: '{agent-*.js,*.zzz}', limit: null }, baseCtx(braceDir));
-   assert.equal(gl.shown, 1);
-   assert.match(gl.text, /agent-line\.js/);
-   const gr = await Search.grepFiles({ pattern: 'hit', limit: null }, baseCtx(braceDir));
-   assert.equal(gr.shown, 3);
-  } finally { fs.rmSync(braceDir, { recursive: true, force: true }); }
+   // P3: brace glob with wildcards + limit:null uses default limit
+   const braceDir = makeTempTree({ 'agent-line.js': 'hit1\nhit2\n', 'other.txt': 'hit3\n' });
+   try {
+    const gl = await Search.globFiles({ pattern: '{agent-*.js,*.zzz}', limit: null }, baseCtx(braceDir));
+    assert.equal(gl.shown, 1);
+    assert.match(gl.text, /agent-line\.js/);
+    const gr = await Search.grepFiles({ pattern: 'hit', limit: null }, baseCtx(braceDir));
+    assert.equal(gr.shown, 3);
+   } finally { fs.rmSync(braceDir, { recursive: true, force: true }); }
+  }
 
   // P3: renderer parity (empty path treated as ".", outside path asks in ask mode, timeout-0 notDone=true, empty=false)
   const sandbox = { window: {}, console, Set, Map, RegExp, Date, JSON, Math, Number, String, Boolean, Array, Object, Error, Promise };
@@ -641,15 +656,17 @@ function loadRendererScript(file, sandbox) {
    assert.equal(argv[argv.length - 1], 'app.js');
    assert.ok(!argv.includes('--max-depth'), 'single-file search must never use --max-depth over directory');
 
-   const matchJs = await Search.grepFiles({ pattern: 'MATCH_B', type: 'js' }, baseCtx(path.join(typeDir, 'src'), { cwd: typeDir, targetFile: appFile }));
-   assert.equal(matchJs.status, 'ok');
-   assert.equal(matchJs.shown, 1);
-   assert.match(matchJs.text, /app\.js/);
-   assert.doesNotMatch(matchJs.text, /sibling\.js/);
+   if (rg) {
+    const matchJs = await Search.grepFiles({ pattern: 'MATCH_B', type: 'js' }, baseCtx(path.join(typeDir, 'src'), { cwd: typeDir, targetFile: appFile }));
+    assert.equal(matchJs.status, 'ok');
+    assert.equal(matchJs.shown, 1);
+    assert.match(matchJs.text, /app\.js/);
+    assert.doesNotMatch(matchJs.text, /sibling\.js/);
 
-   const badType = await Search.grepFiles({ pattern: 'MATCH_B', type: 'nonexistenttype99' }, baseCtx(path.join(typeDir, 'src'), { cwd: typeDir, targetFile: appFile }));
-   assert.equal(badType.status, 'error');
-   assert.equal(badType.reason, 'invalid_input');
+    const badType = await Search.grepFiles({ pattern: 'MATCH_B', type: 'nonexistenttype99' }, baseCtx(path.join(typeDir, 'src'), { cwd: typeDir, targetFile: appFile }));
+    assert.equal(badType.status, 'error');
+    assert.equal(badType.reason, 'invalid_input');
+   }
   } finally { fs.rmSync(typeDir, { recursive: true, force: true }); }
 
   // C: hide grep/glob schemas and prompt lines when ripgrep is unavailable
@@ -741,17 +758,19 @@ function loadRendererScript(file, sandbox) {
   ].join('\n') + '\n';
   const longDir = makeTempTree({ 'ascii.txt': longAscii, 'cjk.txt': longCjk });
   try {
-   const rAscii = await Search.grepFiles({ pattern: 'NEEDLE_TAIL', path: 'ascii.txt' }, baseCtx(longDir, { targetFile: path.join(longDir, 'ascii.txt') }));
-   assert.equal(rAscii.status, 'ok');
-   assert.equal(rAscii.shown, 1);
-   assert.match(rAscii.text, /NEEDLE_TAIL/);
+   if (rg) {
+    const rAscii = await Search.grepFiles({ pattern: 'NEEDLE_TAIL', path: 'ascii.txt' }, baseCtx(longDir, { targetFile: path.join(longDir, 'ascii.txt') }));
+    assert.equal(rAscii.status, 'ok');
+    assert.equal(rAscii.shown, 1);
+    assert.match(rAscii.text, /NEEDLE_TAIL/);
 
-   const rCjk = await Search.grepFiles({ pattern: '目標_NEEDLE', context: 3 }, baseCtx(longDir, { maxOutputBytes: 4096 }));
-   assert.equal(rCjk.shown, 1);
-   assert.match(rCjk.text, /Line 4:/);
-   assert.match(rCjk.text, /目標_NEEDLE/);
-   assert.ok(!rCjk.text.includes('\uFFFD'), 'clipped Unicode line must not contain replacement characters');
-   assert.ok(Buffer.byteLength(rCjk.text, 'utf8') <= 4096 + 64, 'tight output must stay within budget');
+    const rCjk = await Search.grepFiles({ pattern: '目標_NEEDLE', context: 3 }, baseCtx(longDir, { maxOutputBytes: 4096 }));
+    assert.equal(rCjk.shown, 1);
+    assert.match(rCjk.text, /Line 4:/);
+    assert.match(rCjk.text, /目標_NEEDLE/);
+    assert.ok(!rCjk.text.includes('\uFFFD'), 'clipped Unicode line must not contain replacement characters');
+    assert.ok(Buffer.byteLength(rCjk.text, 'utf8') <= 4096 + 64, 'tight output must stay within budget');
+   }
 
    // 3. denyUnsupported message parity even on single-file target
    const rDeny = await Search.grepFiles({ pattern: 'NEEDLE_TAIL' }, baseCtx(longDir, { targetFile: path.join(longDir, 'ascii.txt'), scope: { denyUnsupported: true } }));
@@ -760,7 +779,7 @@ function loadRendererScript(file, sandbox) {
   } finally { fs.rmSync(longDir, { recursive: true, force: true }); }
  });
 
- await check('ordinary grep crosses 5 MiB while multiline retains the documented boundary', async () => {
+ await checkRg('ordinary grep crosses 5 MiB while multiline retains the documented boundary', async () => {
   const limit = Search.DEFAULTS.maxFileBytes;
   const dir = makeTempTree({
    'small.txt': 'COMMON_MARK SMALL_MARK\n',
@@ -864,7 +883,7 @@ function loadRendererScript(file, sandbox) {
     });
     return child;
    });
-   const r = await engine.grepFiles({ pattern: '界' }, baseCtx(root, { rgPath: rg, maxRecordBytes, maxRawBytes }));
+   const r = await engine.grepFiles({ pattern: '界' }, baseCtx(root, { rgPath: mockRg, maxRecordBytes, maxRawBytes }));
    assert.equal(r.status, 'partial');
    assert.equal(r.reason, 'output_budget');
    assert.equal(r.shown, shown);
@@ -879,7 +898,7 @@ function loadRendererScript(file, sandbox) {
   }
  });
 
- await check('B: glob 1600 matches resolves only the sorted prefix candidates', async () => {
+ await checkRg('B: glob 1600 matches resolves only the sorted prefix candidates', async () => {
   const files = {};
   for (let i = 0; i < 1600; i++) files[`packages/p${i % 40}/src/unit${i}.ts`] = 'x';
   const dir = makeTempTree(files);
@@ -954,7 +973,7 @@ function loadRendererScript(file, sandbox) {
    child.emit('close', 0);
   } });
   const res = await engine.globFiles({ pattern: '*.js', limit: 2 }, baseCtx(root, {
-   rgPath: rg, scope: {}, physical(file) {
+   rgPath: mockRg, scope: {}, physical(file) {
     if (file.endsWith('.js')) checked.push(path.basename(file));
     if (file.endsWith('z.js')) throw new Error('unresolved');
     return file;
@@ -968,7 +987,7 @@ function loadRendererScript(file, sandbox) {
   const wide = streamEngine([...many, ...Array(1600).fill('skip.txt')], { batch: true });
   let visits = 0;
   const result = await wide.globFiles({ pattern: '*.js' }, baseCtx(root, {
-   rgPath: rg, scope: {}, physical(file) { if (file.endsWith('.js')) visits++; return file; },
+   rgPath: mockRg, scope: {}, physical(file) { if (file.endsWith('.js')) visits++; return file; },
   }));
   assert.equal(visits, 101);
   assert.deepEqual(globPaths(result), many.sort().slice(0, 100));
@@ -978,7 +997,7 @@ function loadRendererScript(file, sandbox) {
   const engine = streamEngine(['c.js', 'deny.js', 'b.js', 'a.js'], { stall: true });
   const checked = [];
   const result = await engine.globFiles({ pattern: '*.js' }, baseCtx(root, {
-   rgPath: rg, timeoutMs: 300, scope: {}, physical(file) {
+   rgPath: mockRg, timeoutMs: 300, scope: {}, physical(file) {
     if (file.endsWith('.js')) checked.push(path.basename(file));
     if (file.endsWith('deny.js')) throw new Error('unresolved');
     return file;
@@ -997,7 +1016,7 @@ function loadRendererScript(file, sandbox) {
   const engine = streamEngine(items, { stall: stream => { child = stream; } });
   let checks = 0;
   const result = await engine.globFiles({ pattern: '*.js', limit: 2 }, baseCtx(root, {
-   rgPath: rg, timeoutMs: 800, scope: { denyFolders: [path.join(root, 'closed')] }, physical(file) {
+   rgPath: mockRg, timeoutMs: 800, scope: { denyFolders: [path.join(root, 'closed')] }, physical(file) {
     if (file.endsWith('.js')) checks++;
     if (file.endsWith('x.js')) queueMicrotask(() => {
      child.stdout.emit('data', 'b.js\0a.js\0');
@@ -1019,7 +1038,7 @@ function loadRendererScript(file, sandbox) {
    let checks = 0;
    const engine = streamEngine(items, { batch: true });
    const result = await engine.globFiles({ pattern: '*.js' }, baseCtx(root, {
-    rgPath: rg, timeoutMs: abort ? 30000 : 250, signal: ac.signal, scope: {}, physical(file) {
+    rgPath: mockRg, timeoutMs: abort ? 30000 : 250, signal: ac.signal, scope: {}, physical(file) {
      if (file.endsWith('.js') && ++checks === 1) {
       if (abort) ac.abort();
       else Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
@@ -1037,7 +1056,7 @@ function loadRendererScript(file, sandbox) {
  await check('glob accounts for the combined scan and raw limit warnings in its byte budget', async () => {
   const items = ['a'.repeat(841) + '.js', 'zzz.js', 'yyy.js', 'xxx.js', 'ignored.txt'];
   const result = await streamEngine(items, {batch: true}).globFiles({pattern: '*.js', limit: 1},
-   baseCtx(root, {rgPath: rg, scope: {}, physical: f => f, globScanCap: 3, maxOutputBytes: 1024,
+   baseCtx(root, {rgPath: mockRg, scope: {}, physical: f => f, globScanCap: 3, maxOutputBytes: 1024,
     maxRawBytes: items.join('\0').length}));
   assert.equal(result.reason, 'output_budget');
   assert.match(result.text, /Scan capped at 3/);
@@ -1049,7 +1068,7 @@ function loadRendererScript(file, sandbox) {
   for (const count of [3, 4, 10]) {
    const names = ['z.js','y.js','x.js','a.js','b.js','c.js','d.js','e.js','f.js','g.js'].slice(0, count);
    const res = await streamEngine(names).globFiles({ pattern: '*.js', limit: 3 },
-    baseCtx(root, { globScanCap: 3, rgPath: rg, scope: {}, physical: f => f }));
+    baseCtx(root, { globScanCap: 3, rgPath: mockRg, scope: {}, physical: f => f }));
    assert.deepEqual(globPaths(res), ['x.js','y.js','z.js']);
    assert.equal(res.text.includes('Scan capped at 3'), count > 3);
    assert.equal(res.hasMore, count > 3);
@@ -1235,13 +1254,15 @@ function loadRendererScript(file, sandbox) {
     };
     Tools = require(path.join(root, 'desktop', 'tools.js'));
    } finally { Module._load = origLoad; }
-   const res = await Tools.runTool('ws-1', 'grep', { pattern: 'WHITESPACE_OK', path: '   ' }, dir, null);
-   assert.equal(res.status, 'ok');
-   assert.equal(res.shown, 1);
+   if (rg) {
+    const res = await Tools.runTool('ws-1', 'grep', { pattern: 'WHITESPACE_OK', path: '   ' }, dir, null);
+    assert.equal(res.status, 'ok');
+    assert.equal(res.shown, 1);
+   }
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
  });
 
- await check('globToRegex preserves root anchors (/path, ./file), nested braces, and rejects stray braces', async () => {
+ await checkRg('globToRegex preserves root anchors (/path, ./file), nested braces, and rejects stray braces', async () => {
   const dir = makeTempTree({
    'desktop/a.js': 'MARK_ROOT\n',
    'desktop/search.js': 'MARK_ROOT\n',
@@ -1266,7 +1287,7 @@ function loadRendererScript(file, sandbox) {
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
  });
 
- await check('grep handles a file literally named "-" without hanging on stdin', async () => {
+ await checkRg('grep handles a file literally named "-" without hanging on stdin', async () => {
   const dir = makeTempTree({ '-': 'HYPHEN_FILE_OK\n' });
   try {
    const targetFile = path.join(dir, '-');
@@ -1324,6 +1345,199 @@ function loadRendererScript(file, sandbox) {
   assert.equal(snapshotCalled, false);
  });
 
- console.log(`search-tools: ${passed} passed, ${failed} failed`);
+ await check('audit #1: explicit protected path/targetFile cannot bypass protection in Search, Tools, or AgentTools', async () => {
+  const dir = makeTempTree({
+   '.env': 'SECRET_VAL=topsecret\n',
+   '.git/config': 'SECRET_VAL=gitconfig\n',
+   '.ssh/id_rsa': 'SECRET_VAL=sshkey\n',
+   'sub/cert.pem': 'SECRET_VAL=pemkey\n',
+   'ok.js': 'SECRET_VAL=safe\n',
+  });
+  const Module = require('node:module');
+  const origLoad = Module._load;
+  let Tools;
+  try {
+   Module._load = function (req, ...args) {
+    if (req === 'electron') return { app: { getPath: () => os.tmpdir() }, net: {} };
+    return origLoad.apply(this, [req, ...args]);
+   };
+   Tools = require(path.join(root, 'desktop', 'tools.js'));
+  } finally { Module._load = origLoad; }
+
+  try {
+   // Spy proves rg is never even spawned for protected targetFile or targetDir.
+   let spawned = 0;
+   const spyEngine = searchModule(process.platform, () => { spawned += 1; throw new Error('must not spawn'); });
+   const rEnvFile = await spyEngine.grepFiles({ pattern: 'SECRET_VAL' }, baseCtx(dir, { cwd: dir, targetDir: dir, targetFile: path.join(dir, '.env'), rgPath: mockRg }));
+   assert.equal(rEnvFile.reason, 'protected');
+   const rGitDir = await spyEngine.grepFiles({ pattern: 'SECRET_VAL' }, baseCtx(dir, { cwd: dir, targetDir: path.join(dir, '.git'), rgPath: mockRg }));
+   assert.equal(rGitDir.reason, 'protected');
+   const rSshGlob = await spyEngine.globFiles({ pattern: '*' }, baseCtx(dir, { cwd: dir, targetDir: path.join(dir, '.ssh'), rgPath: mockRg }));
+   assert.equal(rSshGlob.reason, 'protected');
+   assert.equal(spawned, 0, 'rg must never be spawned for protected target paths');
+
+   // Tools.runTool blocks explicit protected paths (files, dirs, ADS, and symlinks to protected targets).
+   for (const badPath of ['.env', '.git', '.ssh', 'sub/cert.pem', '.env::$DATA']) {
+    const gr = await Tools.runTool('prot-g-' + badPath, 'grep', { pattern: 'SECRET_VAL', path: badPath }, dir, null);
+    assert.match(String(gr.error || ''), /Protected paths/i, `grep must block ${badPath}`);
+   }
+   for (const badDir of ['.git', '.ssh']) {
+    const gl = await Tools.runTool('prot-gl-' + badDir, 'glob', { pattern: '*', path: badDir }, dir, null);
+    assert.match(String(gl.error || ''), /Protected paths/i, `glob must block ${badDir}`);
+   }
+   const linkToGit = path.join(dir, 'innocent-link');
+   fs.symlinkSync(path.join(dir, '.git'), linkToGit, process.platform === 'win32' ? 'junction' : 'dir');
+   const grLink = await Tools.runTool('prot-link', 'grep', { pattern: 'SECRET_VAL', path: 'innocent-link' }, dir, null);
+   assert.match(String(grLink.error || ''), /Protected paths/i, 'symlink to .git must be blocked');
+
+   // Renderer AgentTools: protected paths require approval in both ask and auto, and never get an Always rule.
+   const sb = { window: {}, console, Set, Map, RegExp, Date, JSON, Math, Number, String, Boolean, Array, Object, Error, Promise };
+   sb.window = sb;
+   sb.I18n = { t: k => k };
+   sb.openghost = { platform: process.platform, tools: {} };
+   loadRendererScript('agent-tools.js', sb);
+   const A = sb.AgentTools;
+   for (const tool of ['grep', 'glob']) {
+    for (const p of ['.env', '.git', '.ssh', 'sub/cert.pem', '.env::$DATA', '~/.ssh']) {
+     assert.equal(A.needsApproval(tool, { pattern: 'x', path: p }, { mode: 'ask', cwd: dir }), true, `${tool} ask ${p}`);
+     assert.equal(A.needsApproval(tool, { pattern: 'x', path: p }, { mode: 'auto', cwd: dir }), true, `${tool} auto ${p}`);
+     assert.equal(A.approvalRule(tool, { pattern: 'x', path: p }, { cwd: dir }), null, `${tool} no Always ${p}`);
+    }
+    assert.equal(A.needsApproval(tool, { pattern: 'x', path: '.' }, { mode: 'ask', cwd: dir }), false);
+    assert.ok(A.approvalRule(tool, { pattern: 'x', path: '.' }, { cwd: dir }), `${tool} ordinary path keeps rule`);
+   }
+   // Ancestor named "secret" does not falsely mark project root as protected.
+   const ancCwd = path.join(dir, 'secret', 'proj');
+   assert.equal(A.needsApproval('grep', { pattern: 'x', path: '.' }, { mode: 'auto', cwd: ancCwd }), false);
+   assert.equal(A.needsApproval('grep', { pattern: 'x', path: '.env' }, { mode: 'auto', cwd: ancCwd }), true);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+ });
+
+ await check('audit #2: in-project junction/symlink pointing outside project is rejected by searchTarget', async () => {
+  const outer = makeTempTree({ 'outside.txt': 'OUTSIDE_SECRET\n' });
+  const proj = makeTempTree({ 'sub/inside.txt': 'INSIDE_OK\n' });
+  const Module = require('node:module');
+  const origLoad = Module._load;
+  let Tools;
+  try {
+   Module._load = function (req, ...args) {
+    if (req === 'electron') return { app: { getPath: () => os.tmpdir() }, net: {} };
+    return origLoad.apply(this, [req, ...args]);
+   };
+   Tools = require(path.join(root, 'desktop', 'tools.js'));
+  } finally { Module._load = origLoad; }
+  try {
+   fs.symlinkSync(outer, path.join(proj, 'ext-link'), process.platform === 'win32' ? 'junction' : 'dir');
+   fs.symlinkSync(path.join(proj, 'sub'), path.join(proj, 'in-link'), process.platform === 'win32' ? 'junction' : 'dir');
+   const grOut = await Tools.runTool('junc-g', 'grep', { pattern: 'OUTSIDE_SECRET', path: 'ext-link' }, proj, null);
+   assert.match(String(grOut.error || ''), /links outside the project folder/i);
+   const glOut = await Tools.runTool('junc-gl', 'glob', { pattern: '*', path: 'ext-link' }, proj, null);
+   assert.match(String(glOut.error || ''), /links outside the project folder/i);
+   if (rg) {
+    const grIn = await Tools.runTool('junc-in', 'grep', { pattern: 'INSIDE_OK', path: 'in-link' }, proj, null);
+    assert.equal(grIn.status, 'ok');
+    assert.equal(grIn.shown, 1);
+    const grDirect = await Tools.runTool('junc-direct', 'grep', { pattern: 'OUTSIDE_SECRET', path: outer }, proj, null);
+    assert.equal(grDirect.status, 'ok');
+    assert.equal(grDirect.shown, 1);
+   }
+  } finally {
+   fs.rmSync(proj, { recursive: true, force: true });
+   fs.rmSync(outer, { recursive: true, force: true });
+  }
+ });
+
+ await check('audit #3 & #5: extractDenyPolicy handles path-scoped ask, plugin command/http hooks, and condition order', () => {
+  const Module = require('node:module');
+  const origLoad = Module._load;
+  let Tools;
+  try {
+   Module._load = function (req, ...args) {
+    if (req === 'electron') return { app: { getPath: () => os.tmpdir() }, net: {} };
+    return origLoad.apply(this, [req, ...args]);
+   };
+   Tools = require(path.join(root, 'desktop', 'tools.js'));
+  } finally { Module._load = origLoad; }
+  const proj = path.join(os.tmpdir(), 'og-audit35-proj');
+
+  // #3a: path-scoped `ask` rule excludes subfolder during parent search, allows when target is already inside subfolder.
+  const askFolderRule = [{ on: true, event: 'PreToolUse', if: [{ field: 'path', op: 'inFolder', value: 'billing' }], then: [{ type: 'ask' }] }];
+  const polRoot = Tools.extractDenyPolicy(askFolderRule, proj, 'grep', { target: proj });
+  assert.equal(polRoot.unsupported, false);
+  assert.equal(polRoot.all, false);
+  assert.equal(polRoot.folders.length, 1);
+  assert.ok(polRoot.folders[0].toLowerCase().endsWith('billing'));
+  const polDirect = Tools.extractDenyPolicy(askFolderRule, proj, 'grep', { target: path.join(proj, 'billing') });
+  assert.deepEqual(polDirect, { folders: [], all: false, unsupported: false });
+
+  // #3b: non-inFolder path-scoped `ask` fails closed to unsupported; non-path `ask` does not block grep/glob.
+  const askExt = [{ on: true, event: 'PreToolUse', if: [{ field: 'path', op: 'endsWith', value: '.sql' }], then: [{ type: 'ask' }] }];
+  assert.equal(Tools.extractDenyPolicy(askExt, proj, 'grep').unsupported, true);
+  const askToolWide = [{ on: true, event: 'PreToolUse', if: [{ field: 'tool', op: 'is', value: 'grep' }], then: [{ type: 'ask' }] }];
+  assert.deepEqual(Tools.extractDenyPolicy(askToolWide, proj, 'grep'), { folders: [], all: false, unsupported: false });
+
+  // #3c: plugin command/http hooks with path-scoped handler.if (e.g. Grep(secret/**)) fail closed for matching tool only.
+  const pluginCmdScoped = [{ on: true, event: 'PreToolUse', matcher: 'Grep', ccIf: 'Grep(secret/**)', if: [], then: [{ type: 'command', command: 'guard.sh' }] }];
+  assert.equal(Tools.extractDenyPolicy(pluginCmdScoped, proj, 'grep').unsupported, true);
+  assert.equal(Tools.extractDenyPolicy(pluginCmdScoped, proj, 'glob').unsupported, false);
+  const pluginHttpScoped = [{ on: true, event: 'PreToolUse', ccIf: 'Glob(private/**)', if: [], then: [{ type: 'http', url: 'https://guard.invalid' }] }];
+  assert.equal(Tools.extractDenyPolicy(pluginHttpScoped, proj, 'glob').unsupported, true);
+  assert.equal(Tools.extractDenyPolicy(pluginHttpScoped, proj, 'grep').unsupported, false);
+  // Tool-wide plugin command hook (no path pattern) does not break grep/glob.
+  const pluginWide = [{ on: true, event: 'PreToolUse', matcher: '*', if: [], then: [{ type: 'command', command: 'log.sh' }] }];
+  assert.deepEqual(Tools.extractDenyPolicy(pluginWide, proj, 'grep'), { folders: [], all: false, unsupported: false });
+
+  // #5: condition order (unusable path condition BEFORE inapplicable tool/command condition) must not block grep/glob.
+  const bashRulePathFirst = [{
+   on: true, event: 'PreToolUse',
+   if: [{ field: 'path', op: 'endsWith', value: '.sh' }, { field: 'tool', op: 'is', value: 'run_bash' }],
+   then: [{ type: 'deny' }],
+  }];
+  assert.deepEqual(Tools.extractDenyPolicy(bashRulePathFirst, proj, 'grep'), { folders: [], all: false, unsupported: false });
+  assert.deepEqual(Tools.extractDenyPolicy(bashRulePathFirst, proj, 'glob'), { folders: [], all: false, unsupported: false });
+  const cmdAfterPath = [{
+   on: true, event: 'PreToolUse',
+   if: [{ field: 'path', op: 'matches', value: '*.env' }, { field: 'command', op: 'startsWith', value: 'rm' }],
+   then: [{ type: 'deny' }],
+  }];
+  assert.deepEqual(Tools.extractDenyPolicy(cmdAfterPath, proj, 'grep'), { folders: [], all: false, unsupported: false });
+ });
+
+ await check('audit #4: files named build/bin/dist/target are not hidden as heavy folders', async () => {
+  const items = ['build', 'bin', 'dist', 'src/target', 'build/out.js', 'dist/bundle.js', 'src/dist/x.js'];
+  const res = await streamEngine(items).globFiles({ pattern: '*' }, baseCtx(root, { scope: {}, physical: f => f, HEAVY: new Set(['build', 'bin', 'dist', 'target']) }));
+  assert.deepEqual(globPaths(res), ['bin', 'build', 'dist', 'src/target']);
+  if (rg) {
+   const dir = makeTempTree({ build: 'HEAVY_FILE_OK\n', 'src/target': 'HEAVY_FILE_OK\n', 'build_dir/a.js': 'x\n', 'dist/hidden.js': 'HEAVY_FILE_OK\n' });
+   try {
+    const gr = await Search.grepFiles({ pattern: 'HEAVY_FILE_OK', output_mode: 'files' }, baseCtx(dir, { HEAVY: new Set(['build', 'bin', 'dist', 'target']) }));
+    assert.equal(gr.shown, 2);
+    assert.match(gr.text, /\bbuild\b/);
+    assert.match(gr.text, /src\/target/);
+    assert.doesNotMatch(gr.text, /dist\/hidden\.js/);
+   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  }
+ });
+
+ await check('audit #7: Linux ownChat scope and rg exclusions stay case-sensitive', () => {
+  const fakeFs = { ...fs, readdirSync: () => [{ name: 'mine' }, { name: 'Mine' }] };
+  const sandbox = {
+   module: { exports: {} }, process: { platform: 'linux', env: process.env }, Buffer, setTimeout, clearTimeout, setImmediate,
+   __dirname: path.join(root, 'desktop'),
+   require: id => (id === 'node:fs' ? fakeFs : require(id)),
+  };
+  loadRendererScript('desktop/search.js', sandbox);
+  const linuxSearch = sandbox.module.exports;
+  const dir = path.join(os.tmpdir(), 'og-linux-chat-case');
+  const chatsRoot = path.join(dir, 'chats');
+  const scope = { chatsRoot, ownChat: 'mine' };
+  assert.equal(linuxSearch.withinScope(path.join(chatsRoot, 'mine', 'ok.js'), scope, {}), true);
+  assert.equal(linuxSearch.withinScope(path.join(chatsRoot, 'Mine', 'other.js'), scope, {}), false);
+  const args = linuxSearch.buildRgGlobArgs({}, baseCtx(dir, { scope }));
+  assert.ok(args.includes('!/chats/Mine'), 'Linux rg args must exclude differently-cased sibling chat folder');
+  assert.ok(!args.includes('!/chats/mine'), 'Linux rg args must keep ownChat folder');
+ });
+
+ console.log(`search-tools: ${passed} passed, ${failed} failed${skipped ? `, ${skipped} skipped (rg not in PATH)` : ''}`);
  if (failed) process.exit(1);
 })();

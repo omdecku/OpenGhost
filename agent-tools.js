@@ -876,6 +876,36 @@ function attachedFile(attached, cwd, path) {
 // The pictures a show_pictures call asks for, as objects whatever came.
 const pictureList = args => (Array.isArray(args?.pictures) ? args.pictures : []).filter(item => item && typeof item === 'object');
 
+// Kept in lockstep with desktop/search.js::isProtectedPath.
+const PROTECTED_PATH = /(^|[\\/])\.(git|ssh|aws|gnupg|kube|docker)([\\/]|[:]|$)|(^|[\\/])(\.env(\..+)?|\.(npmrc|pypirc|netrc|git-credentials|htpasswd|pgpass)|id_rsa|id_ed25519|id_dsa|id_ecdsa|credentials|secrets?)([\\/.:]|$)|\.(pem|key|pfx|p12|jks|kdbx)(:.*)?$/i;
+const PROTECTED_SEG = /^(?:\.(?:git|ssh|aws|gnupg|kube|docker)|\.env(?:\..+)?|\.(?:npmrc|pypirc|netrc|git-credentials|htpasswd|pgpass)(?:\.|$)|(?:id_rsa|id_ed25519|id_dsa|id_ecdsa|credentials|secrets?)(?:\.|$)|.+\.(?:pem|key|pfx|p12|jks|kdbx))$/i;
+
+function isProtectedPath(full) {
+ const text = String(full || '');
+ if (!text) return false;
+ if (PROTECTED_PATH.test(text)) return true;
+ for (const part of text.split(/[\\/]/)) {
+  if (!part || part === '.' || part === '..' || /^[a-zA-Z]:$/.test(part)) continue;
+  let seg = /^[a-zA-Z]:/.test(part) ? part.slice(2) : part;
+  const colon = seg.indexOf(':');
+  if (colon !== -1) seg = seg.slice(0, colon);
+  seg = seg.replace(/[. ]+$/, '');
+  if (seg && PROTECTED_SEG.test(seg)) return true;
+ }
+ return false;
+}
+
+function protectedTarget(cwd, rawTarget) {
+ const target = String(rawTarget ?? '.').trim() || '.';
+ const full = resolve(cwd, target);
+ if (!full) return isProtectedPath(target);
+ if (cwd && inside(cwd, target)) {
+  const rel = relative(cwd, full);
+  return rel !== '.' && isProtectedPath(rel);
+ }
+ return isProtectedPath(full);
+}
+
 function needsApproval(name, args, { mode, cwd, attached = [], apart = null, panel = null }) {
  if (mode === 'full') return false;
  const ask = mode !== 'auto';
@@ -889,7 +919,9 @@ function needsApproval(name, args, { mode, cwd, attached = [], apart = null, pan
   case 'glob': {
    const rawPath = args?.path;
    const target = rawPath === undefined || rawPath === null || (typeof rawPath === 'string' && !rawPath.trim()) ? '.' : rawPath;
-   return ask && (typeof target !== 'string' || !inside(cwd, target));
+   if (typeof target !== 'string') return true;
+   if (protectedTarget(cwd, target)) return true;
+   return ask && !inside(cwd, target);
   }
   case 'write_file':
   case 'write_office':
@@ -922,7 +954,7 @@ function needsApproval(name, args, { mode, cwd, attached = [], apart = null, pan
 
 // An ASK exception is a tool kind, never a change of mode. Shell and git match the exact request and working folder;
 // file writes stay in the project (or at the one outside file). Sensitive browser actions still ask every time.
-const ALWAYS_READ = new Set(['read_file', 'list_files', 'grep', 'glob', 'pdf_pages', 'web_search', 'fetch_url', 'find_media', 'show_pictures']);
+const ALWAYS_READ = new Set(['read_file', 'list_files', 'pdf_pages', 'web_search', 'fetch_url', 'find_media', 'show_pictures']);
 function approvalRule(name, args, { cwd = '', apart = null, panel = null } = {}) {
  const rule = (scope = '', hint = 'kind') => ({ key: JSON.stringify([name, scope]), hint: I18n.t(`approve.always.${hint}`) });
  const pathScope = shown => {
@@ -947,6 +979,11 @@ function approvalRule(name, args, { cwd = '', apart = null, panel = null } = {})
   return !/^(?:[a-z][\w+.-]*:|[\\/])/i.test(text);
  };
  if (ALWAYS_READ.has(name)) return rule();
+ if (name === 'grep' || name === 'glob') {
+  const rawPath = args?.path;
+  const target = rawPath === undefined || rawPath === null || (typeof rawPath === 'string' && !rawPath.trim()) ? '.' : rawPath;
+  return typeof target === 'string' && !protectedTarget(cwd, target) ? rule() : null;
+ }
  if (name === SHELL.tool) return typeof args.command === 'string' && args.command.trim() ? exact(args.command) : null;
  if (name === 'git') return Array.isArray(args.args) || typeof args.args === 'string' ? exact(args.args) : null;
  if (name === 'write_file' || name === 'write_office' || name === 'edit_file' || (name === 'browser_screenshot' && args.save_to !== undefined)) {
