@@ -1704,6 +1704,445 @@ function loadRendererScript(file, sandbox) {
   // AutoJudge fails closed (hard red-line) for grep/glob so protected paths in Auto mode always ask the user.
   assert.equal(sb.AutoJudge.isHardRedLine('grep', { pattern: 'x', path: '.env' }, { cwd: root }), true);
   assert.equal(sb.AutoJudge.isHardRedLine('glob', { pattern: '*', path: '.git' }, { cwd: root }), true);
+
+  // L4: glob.no_ignore schema description clearly refers to ignored files, not .gitignore files themselves.
+  const globSchema = sb.AgentTools.schemas.find(s => s.function.name === 'glob');
+  assert.match(globSchema.function.parameters.properties.no_ignore.description, /ignored by \.gitignore/i);
+ });
+
+ await check('T1: findRipgrep resolves relative RIPGREP_PATH to one stable absolute path across probe, types, and search', async () => {
+  const probed = [];
+  const existsChecked = [];
+  const relCandidate = path.join('.', 'bin', 'fake-rg');
+  const expectedAbs = path.resolve(relCandidate);
+  const found = await Search.findRipgrep({
+   env: { RIPGREP_PATH: relCandidate },
+   existsSync: p => { existsChecked.push(p); return p === expectedAbs; },
+   runProbe: p => { probed.push(p); return p === expectedAbs; },
+  });
+  assert.equal(found, expectedAbs);
+  assert.equal(path.isAbsolute(found), true);
+  assert.deepEqual(existsChecked, [expectedAbs]);
+  assert.deepEqual(probed, [expectedAbs]);
+
+  // Verify the same absolute executable is passed to --type-list and search across different cwds.
+  const seenExes = [];
+  const makeChild = stdoutBuf => {
+   const child = new EventEmitter();
+   child.stdout = new EventEmitter();
+   child.stderr = new EventEmitter();
+   child.stderr.setEncoding = () => {};
+   child.kill = () => { child.killed = true; setImmediate(() => child.emit('close', null)); };
+   setImmediate(() => {
+    child.stdout.emit('data', stdoutBuf);
+    if (!child.killed) child.emit('close', 0);
+   });
+   return child;
+  };
+  const sandbox = {
+   module: { exports: {} },
+   process: { platform: process.platform, env: process.env, resourcesPath: process.resourcesPath },
+   Buffer, setTimeout, clearTimeout, setImmediate,
+   __dirname: path.join(root, 'desktop'),
+   require: id => id === 'node:child_process' ? {
+    spawn: (exe, argv) => {
+     seenExes.push({ exe, argv });
+     return makeChild(Buffer.from(`${JSON.stringify({ type: 'match', data: { path: { text: 'a.js' }, line_number: 1, lines: { text: 'hit\n' }, submatches: [{ start: 0, end: 3 }] } })}\n`));
+    },
+    spawnSync: (exe, argv) => {
+     seenExes.push({ exe, sync: true, argv });
+     return { status: 0, stdout: 'js: *.js\n' };
+    },
+   } : require(id),
+  };
+  loadRendererScript('desktop/search.js', sandbox);
+  const engine = sandbox.module.exports;
+  const dirA = fs.mkdtempSync(path.join(os.tmpdir(), 'og-t1-a-'));
+  const dirB = fs.mkdtempSync(path.join(os.tmpdir(), 'og-t1-b-'));
+  try {
+   fs.writeFileSync(path.join(dirA, 'a.js'), 'hit\n');
+   fs.writeFileSync(path.join(dirB, 'a.js'), 'hit\n');
+   await engine.grepFiles({ pattern: 'hit', type: 'js' }, baseCtx(dirA, { rgPath: found, targetFile: path.join(dirA, 'a.js') }));
+   await engine.grepFiles({ pattern: 'hit', type: 'js' }, baseCtx(dirB, { rgPath: found }));
+   assert.ok(seenExes.length >= 3);
+   for (const call of seenExes) {
+    assert.equal(call.exe, expectedAbs);
+    assert.equal(path.isAbsolute(call.exe), true);
+   }
+  } finally {
+   fs.rmSync(dirA, { recursive: true, force: true });
+   fs.rmSync(dirB, { recursive: true, force: true });
+  }
+ });
+
+ await check('T2: POSIX path classification in agent-tools matches native POSIX semantics (literal backslashes)', () => {
+  const sb = { window: {}, console, Set, Map, RegExp, Date, JSON, Math, Number, String, Boolean, Array, Object, Error, Promise };
+  sb.window = sb;
+  sb.I18n = { t: k => k };
+  sb.openghost = { platform: 'linux', tools: {} };
+  loadRendererScript('agent-tools.js', sb);
+  const AT = sb.window.AgentTools;
+  const cwd = '/project';
+  const cases = [
+   { input: '/other\\..\\project/secret.txt', inside: false, ask: true },
+   { input: '/outside/file.js', inside: false, ask: true },
+   { input: 'sub\\..\\other', inside: true, ask: false, label: 'sub\\..\\other' },
+   { input: '~\\literal', inside: true, ask: false, label: '~\\literal' },
+   { input: '/project/src/app.js', inside: true, ask: false, label: 'app.js' },
+   { input: '/project/dir\\file.js', inside: true, ask: false, label: 'dir\\file.js' },
+  ];
+  for (const tc of cases) {
+   assert.equal(AT.inside(cwd, tc.input), tc.inside, `inside(${tc.input})`);
+   assert.equal(AT.needsApproval('grep', { pattern: 'x', path: tc.input }, { mode: 'ask', cwd }), tc.ask, `ask(${tc.input})`);
+   if (tc.label) {
+    const desc = AT.describe('grep', { pattern: 'x', path: tc.input }, cwd);
+    assert.equal(desc.places[0].label, tc.label, `describe label(${tc.input})`);
+   }
+  }
+ });
+
+ if (rg) {
+  await check('F1: grep --type gives identical folder and explicit-file results for case and extension aliases', async () => {
+   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'og-f1-'));
+   try {
+    const files = ['demo.js', 'DEMO.JS', 'app.jsx', 'mod.mjs', 'util.cjs'];
+    for (const f of files) fs.writeFileSync(path.join(dir, f), `const ${f.replace(/\W/g, '_')} = "NEEDLE";\n`);
+    const folderRes = await Search.grepFiles({ pattern: 'NEEDLE', type: 'js', output_mode: 'files' }, baseCtx(dir));
+    assert.equal(folderRes.status, 'ok');
+    const folderSet = new Set(folderRes.text.split(/\r?\n/).slice(2).map(s => s.trim()).filter(Boolean));
+    for (const f of files) {
+     const fileRes = await Search.grepFiles({ pattern: 'NEEDLE', type: 'js', output_mode: 'files' }, baseCtx(dir, { targetFile: path.join(dir, f) }));
+     assert.equal(fileRes.status, 'ok');
+     assert.equal(fileRes.shown > 0, folderSet.has(f), `folder vs explicit file mismatch for ${f}`);
+    }
+    // Specifically verify DEMO.JS does not diverge and aliases match identically.
+    const aliasFolder = await Search.grepFiles({ pattern: 'NEEDLE', type: 'jsx', output_mode: 'files' }, baseCtx(dir));
+    const aliasFile = await Search.grepFiles({ pattern: 'NEEDLE', type: 'jsx', output_mode: 'files' }, baseCtx(dir, { targetFile: path.join(dir, 'app.jsx') }));
+    assert.equal(aliasFolder.shown > 0, aliasFile.shown > 0);
+   } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+   }
+  });
+ } else {
+  skipped++;
+ }
+
+ await check('F2: hooks receive structural outcome for grep/glob in main chat and helpers', async () => {
+  let nextResult = null;
+  const hookEvents = [];
+  const sb = {
+   window: {}, document: { createElement: () => ({ className: '', style: {}, append() {}, appendChild() {}, querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, setAttribute() {}, remove() {} }), querySelector: () => null, querySelectorAll: () => [] },
+   console, Set, Map, WeakMap, RegExp, Date, JSON, Math, Number, String, Boolean, Array, Object, Error, Promise, AbortController, setTimeout, clearTimeout,
+   CustomEvent: class CustomEvent { constructor(type, opts) { this.type = type; this.detail = opts?.detail; } },
+   dispatchEvent() {},
+   performance: { now: () => Date.now() },
+  };
+  sb.window = sb;
+  sb.I18n = { t: k => k };
+  sb.Rules = { all: () => [] };
+  sb.Desk = { holder: () => null, claim() {}, release() {} };
+  sb.openghost = {
+   platform: process.platform,
+   tools: {
+    environment: async () => ({ shell: 'powershell', git: true, ripgrep: true }),
+    run: async () => nextResult,
+    cancel: () => {},
+   },
+  };
+  loadRendererScript('agent-tools.js', sb);
+  sb.AgentTools = sb.window.AgentTools;
+  loadRendererScript('agent-line.js', sb);
+  sb.AgentLine = sb.window.AgentLine;
+  loadRendererScript('chat.js', sb);
+  loadRendererScript('helpers.js', sb);
+
+  const chat = Object.create(sb.Chat.prototype);
+  Object.assign(chat, {
+   tools: 0,
+   modeOf: () => 'full',
+   cwd: () => root,
+   attachedFiles: () => ({}),
+   seat: () => null,
+   browserOf: () => null,
+   ruleBefore: async () => null,
+   rulePermission: async () => null,
+   rules: async (_conv, _turn, event, facts, agent) => {
+    hookEvents.push({ event, facts, agent });
+    return null;
+   },
+   stepFacts: (name, args) => ({ tool_name: name === 'glob' ? 'Glob' : name === 'grep' ? 'Grep' : name, path: args?.path || '' }),
+   say() {},
+   showGhost() {},
+  });
+  const conv = { id: 'c-f2', record: { id: 'c-f2', folder: root } };
+  const view = { status: {} };
+
+  // 1. Successful glob returning Error-handling.js -> PostToolUse (not Failure).
+  nextResult = { status: 'ok', reason: '', shown: 1, empty: false, cancelled: false, timedOut: false, incomplete: false, text: 'Error-handling.js' };
+  const turn1 = { controller: new AbortController(), queue: [], approvals: new Set(), step: new AbortController(), ruleSteps: new Map() };
+  const out1 = {};
+  const res1 = await chat.useTool(conv, turn1, view, { id: 'c1', function: { name: 'glob', arguments: JSON.stringify({ pattern: 'Error*' }) } }, out1);
+  await chat.ruleAfter(conv, turn1, turn1.ruleSteps.get('c1'), res1, null, out1);
+  assert.equal(hookEvents.at(-1).event, 'PostToolUse');
+
+  // 2. Raw cancelled search -> NO hook executed.
+  const countBeforeCancel = hookEvents.length;
+  nextResult = { status: 'cancelled', reason: 'cancelled', shown: 0, empty: false, cancelled: true, timedOut: false, incomplete: false, text: '(Search cancelled.)' };
+  const out2 = {};
+  const res2 = await chat.useTool(conv, turn1, view, { id: 'c2', function: { name: 'grep', arguments: JSON.stringify({ pattern: 'x' }) } }, out2);
+  await chat.ruleAfter(conv, turn1, turn1.ruleSteps.get('c2'), res2, null, out2);
+  assert.equal(hookEvents.length, countBeforeCancel, 'cancelled search must not trigger PostToolUse or PostToolUseFailure');
+
+  // 3. Full timeout with 0 hits -> PostToolUseFailure with reason=timeout.
+  nextResult = { status: 'partial', reason: 'timeout', shown: 0, empty: false, cancelled: false, timedOut: true, incomplete: true, text: '(Search timed out after 30 s; results may be incomplete.)' };
+  const out3 = {};
+  const res3 = await chat.useTool(conv, turn1, view, { id: 'c3', function: { name: 'grep', arguments: JSON.stringify({ pattern: 'x' }) } }, out3);
+  await chat.ruleAfter(conv, turn1, turn1.ruleSteps.get('c3'), res3, null, out3);
+  assert.equal(hookEvents.at(-1).event, 'PostToolUseFailure');
+  assert.equal(hookEvents.at(-1).facts.extra.reason, 'timeout');
+
+  // 4. Partial non-empty timeout -> PostToolUse with partial=true preserved.
+  nextResult = { status: 'partial', reason: 'timeout', shown: 2, empty: false, cancelled: false, timedOut: true, incomplete: true, text: 'Found 2 matches\n\na.js\n  Line 1: x' };
+  const out4 = {};
+  const res4 = await chat.useTool(conv, turn1, view, { id: 'c4', function: { name: 'grep', arguments: JSON.stringify({ pattern: 'x' }) } }, out4);
+  await chat.ruleAfter(conv, turn1, turn1.ruleSteps.get('c4'), res4, null, out4);
+  assert.equal(hookEvents.at(-1).event, 'PostToolUse');
+  assert.equal(hookEvents.at(-1).facts.extra.tool_response.partial, true);
+  assert.equal(hookEvents.at(-1).facts.extra.tool_response.reason, 'timeout');
+
+  // 5. Same path through helperTool -> Error-handling.js goes to PostToolUse.
+  nextResult = { status: 'ok', reason: '', shown: 1, empty: false, cancelled: false, timedOut: false, incomplete: false, text: 'Error-handling.js' };
+  const helperTurn = { controller: new AbortController(), ruleSteps: new Map() };
+  const helper = { id: 'h1', title: 'Scout', state: 'working', log: [], files: new Set(), conv: { id: 'hc1', turn: helperTurn, record: { id: 'hc1', folder: root } }, controller: helperTurn.controller };
+  const outH = {};
+  const resH = await chat.helperTool(conv, helper, { id: 'hc-1', function: { name: 'glob', arguments: JSON.stringify({ pattern: 'Error*' }) } }, outH);
+  await chat.ruleAfter(conv, helperTurn, helperTurn.ruleSteps.get('hc-1'), resH, { id: 'h1' }, outH);
+  assert.equal(hookEvents.at(-1).event, 'PostToolUse');
+  assert.deepEqual(hookEvents.at(-1).agent, { id: 'h1' });
+ });
+
+ await check('F3: stopHelper and stopHelpers cancel active helper search IPC exactly once without touching sibling or finished calls', async () => {
+  const cancelledIds = [];
+  const resolvers = new Map();
+  const sb = {
+   window: {}, document: { createElement: () => ({ className: '', style: {}, append() {}, appendChild() {}, querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, setAttribute() {}, remove() {} }), querySelector: () => null, querySelectorAll: () => [] },
+   console, Set, Map, WeakMap, RegExp, Date, JSON, Math, Number, String, Boolean, Array, Object, Error, Promise, AbortController, setTimeout, clearTimeout,
+   CustomEvent: class CustomEvent { constructor(type, opts) { this.type = type; this.detail = opts?.detail; } },
+   dispatchEvent() {},
+   performance: { now: () => Date.now() },
+  };
+  sb.window = sb;
+  sb.I18n = { t: k => k };
+  sb.Desk = { holder: () => null, claim() {}, release() {} };
+  sb.openghost = {
+   platform: process.platform,
+   tools: {
+    environment: async () => ({ shell: 'powershell', git: true, ripgrep: true }),
+    run: (id, name) => new Promise(resolve => {
+     if (name === 'list_files') { resolve({ path: '.', text: 'a.js' }); return; }
+     resolvers.set(id, resolve);
+    }),
+    cancel: id => cancelledIds.push(id),
+   },
+  };
+  loadRendererScript('agent-tools.js', sb);
+  sb.AgentTools = sb.window.AgentTools;
+  loadRendererScript('agent-line.js', sb);
+  sb.AgentLine = sb.window.AgentLine;
+  loadRendererScript('chat.js', sb);
+  loadRendererScript('helpers.js', sb);
+
+  const chat = Object.create(sb.Chat.prototype);
+  Object.assign(chat, {
+   tools: 0,
+   modeOf: () => 'full',
+   cwd: () => root,
+   attachedFiles: () => ({}),
+   browserOf: () => null,
+   ruleBefore: async () => null,
+   rulePermission: async () => null,
+  });
+  const makeHelper = id => {
+   const controller = new AbortController();
+   const turn = { controller, ruleSteps: new Map() };
+   return { id, title: id, state: 'working', log: [], files: new Set(), controller, conv: { id: `conv-${id}`, turn, record: { id: `conv-${id}`, folder: root } } };
+  };
+  const hA = makeHelper('hA');
+  const hB = makeHelper('hB');
+  const hC = makeHelper('hC');
+  const parent = { id: 'p1', record: { id: 'p1', folder: root }, helpers: [hA, hB, hC] };
+
+  // hC finishes normally first; stopping hC later must NOT cancel its already-finished tool id.
+  const resC = await chat.helperTool(parent, hC, { id: 'call-c', function: { name: 'list_files', arguments: '{}' } }, {});
+  assert.match(resC, /a\.js/);
+  chat.stopHelper(parent, hC, 'user');
+  assert.equal(cancelledIds.length, 0, 'completed helper tool must not be cancelled on later stop');
+
+  // hA runs grep and hB runs glob concurrently.
+  const runA = chat.helperTool(parent, hA, { id: 'call-a', function: { name: 'grep', arguments: JSON.stringify({ pattern: 'slow' }) } }, {});
+  const runB = chat.helperTool(parent, hB, { id: 'call-b', function: { name: 'glob', arguments: JSON.stringify({ pattern: '**/*' }) } }, {});
+  await new Promise(r => setTimeout(r, 15));
+  const idA = hA.conv.turn.tool;
+  const idB = hB.conv.turn.tool;
+  assert.ok(idA && idB && idA !== idB);
+
+  // Stop only hA -> cancels only idA once; hB stays untouched.
+  chat.stopHelper(parent, hA, 'user');
+  await runA;
+  assert.deepEqual(cancelledIds, [idA]);
+  assert.equal(hB.conv.turn.tool, idB);
+
+  // Stop all helpers -> cancels idB once; idA is not cancelled a second time.
+  chat.stopHelpers(parent);
+  await runB;
+  assert.deepEqual(cancelledIds, [idA, idB]);
+ });
+
+ await check('F4: POSIX filenames with newline and literal backslash keep exact identity across count, files, content, and glob', async () => {
+  const makeChild = stdoutBuf => {
+   const child = new EventEmitter();
+   child.stdout = new EventEmitter();
+   child.stderr = new EventEmitter();
+   child.stderr.setEncoding = () => {};
+   child.kill = () => { child.killed = true; setImmediate(() => child.emit('close', null)); };
+   setImmediate(() => {
+    child.stdout.emit('data', stdoutBuf);
+    if (!child.killed) child.emit('close', 0);
+   });
+   return child;
+  };
+  const loadPosixSearch = spawnFn => {
+   const sandbox = {
+    module: { exports: {} },
+    process: { platform: 'linux', env: process.env, resourcesPath: process.resourcesPath },
+    Buffer, setTimeout, clearTimeout, setImmediate,
+    __dirname: path.join(root, 'desktop'),
+    require: id => {
+     if (id === 'node:child_process') return { spawn: spawnFn, spawnSync: () => ({ status: 1, stdout: '' }) };
+     if (id === 'node:path') return path.posix;
+     return require(id);
+    },
+   };
+   loadRendererScript('desktop/search.js', sandbox);
+   return sandbox.module.exports;
+  };
+  const posixCtx = { cwd: '/repo', targetDir: '/repo', rgPath: '/usr/bin/rg', scope: {}, physical: f => f, HEAVY: new Set() };
+
+  // count mode: <path>\0<count>\n even when <path> contains \n or literal \
+  const countEngine = loadPosixSearch(() => makeChild(
+   Buffer.from('normal.js\x002\na\nb.js\x003\nfoo\\bar.js\x001\n', 'utf8')
+  ));
+  const countRes = await countEngine.grepFiles({ pattern: 'x', output_mode: 'count' }, posixCtx);
+  assert.equal(countRes.status, 'ok');
+  assert.equal(countRes.shown, 3);
+  assert.equal(countRes.total, 6);
+  assert.ok(countRes.text.includes('normal.js: 2'));
+  assert.ok(countRes.text.includes('"a\\nb.js": 3'), `expected reversible LF name, got: ${countRes.text}`);
+  assert.ok(countRes.text.includes('foo\\bar.js: 1'), `expected literal backslash preserved, got: ${countRes.text}`);
+
+  // files mode
+  const filesEngine = loadPosixSearch(() => makeChild(
+   Buffer.from('normal.js\0a\nb.js\0foo\\bar.js\0', 'utf8')
+  ));
+  const filesRes = await filesEngine.grepFiles({ pattern: 'x', output_mode: 'files' }, posixCtx);
+  assert.equal(filesRes.shown, 3);
+  assert.ok(filesRes.text.includes('"a\\nb.js"'));
+  assert.ok(filesRes.text.includes('foo\\bar.js'));
+
+  // content mode
+  const jsonLines = ['normal.js', 'a\nb.js', 'foo\\bar.js'].map(name => JSON.stringify({
+   type: 'match',
+   data: { path: { text: name }, line_number: 1, lines: { text: 'x\n' }, submatches: [{ start: 0, end: 1 }] },
+  })).join('\n') + '\n';
+  const contentEngine = loadPosixSearch(() => makeChild(Buffer.from(jsonLines, 'utf8')));
+  const contentRes = await contentEngine.grepFiles({ pattern: 'x', output_mode: 'content' }, posixCtx);
+  assert.equal(contentRes.shown, 3);
+  assert.ok(contentRes.text.includes('"a\\nb.js"'));
+  assert.ok(contentRes.text.includes('foo\\bar.js'));
+
+  // glob mode
+  const globEngine = loadPosixSearch(() => makeChild(
+   Buffer.from('normal.js\0a\nb.js\0foo\\bar.js\0', 'utf8')
+  ));
+  const globRes = await globEngine.globFiles({ pattern: '*.js' }, posixCtx);
+  assert.equal(globRes.shown, 3);
+  assert.ok(globRes.text.includes('"a\\nb.js"'));
+  assert.ok(globRes.text.includes('foo\\bar.js'));
+ });
+
+ await check('F5: disjoint inFolder AND-conditions are inapplicable, nested narrows, unknown stays fail-closed', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'og-f5-'));
+  const dirA = path.join(dir, 'alpha');
+  const dirB = path.join(dir, 'beta');
+  const childA = path.join(dirA, 'nested');
+  fs.mkdirSync(childA, { recursive: true });
+  fs.mkdirSync(dirB, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'ok.txt'), 'FINDME\n');
+  fs.writeFileSync(path.join(childA, 'secret.txt'), 'FINDME\n');
+  try {
+   const loadToolsWithRules = rules => {
+    const mockElectron = { app: { getPath: () => dir, isPackaged: false }, clipboard: {}, nativeImage: {}, shell: {} };
+    const Module = require('node:module');
+    const origLoad = Module._load;
+    const toolsPath = path.join(root, 'desktop', 'tools.js');
+    const rulesPath = path.join(root, 'desktop', 'rules.js');
+    const pluginsPath = path.join(root, 'desktop', 'plugins.js');
+    delete require.cache[toolsPath];
+    Module._load = function (request, parent, isMain) {
+     if (request === 'electron') return mockElectron;
+     if (parent && parent.filename === toolsPath && request === './rules') {
+      return { read: () => ({ rules }), project: () => ({ rules: [], trusted: true }) };
+     }
+     if (parent && parent.filename === toolsPath && request === './plugins') {
+      return { allowedHooks: () => ({ ok: true, hooks: [] }) };
+     }
+     return origLoad.apply(this, arguments);
+    };
+    try { return require(toolsPath); } finally { Module._load = origLoad; delete require.cache[toolsPath]; }
+   };
+
+   // 1. Disjoint sibling inFolder AND -> inapplicable, normal search works.
+   const tDisjoint = loadToolsWithRules([{
+    on: true, event: 'PreToolUse', matcher: 'Grep',
+    if: [{ field: 'path', op: 'inFolder', value: dirA }, { field: 'path', op: 'inFolder', value: dirB }],
+    then: [{ type: 'deny' }],
+   }]);
+   const rDisjoint = await tDisjoint.runTool('f5-1', 'grep', { pattern: 'FINDME' }, dir);
+   assert.equal(rDisjoint.error, undefined, `disjoint AND should not fail-closed: ${rDisjoint.error}`);
+   assert.ok(rDisjoint.shown >= 1);
+
+   // 2. Nested inFolder AND -> narrows to childA (blocks childA, allows root ok.txt).
+   const tNested = loadToolsWithRules([{
+    on: true, event: 'PreToolUse', matcher: 'Grep',
+    if: [{ field: 'path', op: 'inFolder', value: dirA }, { field: 'path', op: 'inFolder', value: childA }],
+    then: [{ type: 'deny' }],
+   }]);
+   const rNested = await tNested.runTool('f5-2', 'grep', { pattern: 'FINDME', output_mode: 'files' }, dir);
+   assert.equal(rNested.error, undefined);
+   assert.ok(rNested.text.includes('ok.txt'));
+   assert.ok(!rNested.text.includes('secret.txt'));
+
+   // 3. Same folder inFolder AND -> blocks dirA.
+   const tSame = loadToolsWithRules([{
+    on: true, event: 'PreToolUse', matcher: 'Grep',
+    if: [{ field: 'path', op: 'inFolder', value: dirA }, { field: 'path', op: 'inFolder', value: dirA }],
+    then: [{ type: 'deny' }],
+   }]);
+   const rSame = await tSame.runTool('f5-3', 'grep', { pattern: 'FINDME', output_mode: 'files' }, dir);
+   assert.equal(rSame.error, undefined);
+   assert.ok(!rSame.text.includes('secret.txt'));
+
+   // 4. Unknown path op -> still fail-closed (unsupported).
+   const tUnknown = loadToolsWithRules([{
+    on: true, event: 'PreToolUse', matcher: 'Grep',
+    if: [{ field: 'path', op: 'matches', value: '.*secret.*' }],
+    then: [{ type: 'deny' }],
+   }]);
+   const rUnknown = await tUnknown.runTool('f5-4', 'grep', { pattern: 'FINDME' }, dir);
+   assert.match(String(rUnknown.error || ''), /cannot be applied to a search/i);
+  } finally {
+   fs.rmSync(dir, { recursive: true, force: true });
+  }
  });
 
  console.log(`search-tools: ${passed} passed, ${failed} failed${skipped ? `, ${skipped} skipped (rg not in PATH)` : ''}`);

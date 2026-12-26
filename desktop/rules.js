@@ -63,10 +63,6 @@ function write(rules) {
 const TRUST = () => path.join(HOME(), 'trusted.json');
 const hashOf = file => { try { return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex'); } catch { return ''; } };
 const trustKey = folder => path.resolve(folder).toLowerCase();
-function trustedHash(folder) {
- const data = readJson(TRUST());
- return data && !data.error ? data[trustKey(folder)] || '' : '';
-}
 function trust(folder) {
  const file = path.join(folder, PROJECT), hash = hashOf(file), data = readJson(TRUST());
  writeJson(TRUST(), { ...(data && !data.error ? data : {}), [trustKey(folder)]: hash });

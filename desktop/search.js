@@ -82,7 +82,9 @@ const MAX_FILE_LABEL = DEFAULTS.maxFileBytes % (1024 * 1024) === 0
  : `${DEFAULTS.maxFileBytes} bytes`;
 const SCOPE_NOTE = `(Search scope: files up to ${MAX_FILE_LABEL}. Larger files are excluded.)`;
 
-const posix = value => String(value || '').replace(/\\/g, '/');
+const IS_WIN = process.platform === 'win32';
+const posix = value => (IS_WIN ? String(value || '').replace(/\\/g, '/') : String(value || ''));
+const formatDisplayPath = value => (/[\r\n]/.test(String(value || '')) ? JSON.stringify(String(value)) : String(value || ''));
 const byteLen = text => Buffer.byteLength(String(text ?? ''), 'utf8');
 const hasNullByte = value => typeof value === 'string' && value.includes('\0');
 const relPosix = (from, to) => posix(path.relative(from, to));
@@ -277,7 +279,7 @@ function matchGlobTokens(tokens, str) {
  return curr[m] === 1;
 }
 
-function globToRegex(pattern) {
+function globToRegex(pattern, { caseFold = POSIX_CASE_FOLD } = {}) {
  const trimmed = posix(String(pattern || '').trim());
  if (!trimmed || trimmed.length > 512) return null;
  const hasRootPrefix = trimmed.startsWith('/') || trimmed.startsWith('./');
@@ -287,7 +289,7 @@ function globToRegex(pattern) {
  const collapsed = raw.replace(/\*{3,}/g, '**').replace(/(?:\*\*\/){2,}/g, '**/');
  const branches = expandBraces(collapsed);
  if (!branches) return null;
- const fold = POSIX_CASE_FOLD;
+ const fold = !!caseFold;
  const compiled = [];
  for (const branch of branches) {
   const tokens = tokenizeGlobBranch(branch.replace(/\*{3,}/g, '**').replace(/(?:\*\*\/){2,}/g, '**/'), fold);
@@ -475,9 +477,9 @@ async function findRipgrep(options = {}) {
  if (!options.env && !options.existsSync && !options.runProbe && cachedRg !== undefined) return cachedRg;
  const binName = process.platform === 'win32' ? 'rg.exe' : 'rg';
  const candidates = [];
- if (env.RIPGREP_PATH) candidates.push(env.RIPGREP_PATH);
- if (process.resourcesPath) candidates.push(path.join(process.resourcesPath, 'bin', binName));
- candidates.push(path.join(__dirname, 'bin', binName));
+ if (env.RIPGREP_PATH) candidates.push(path.resolve(env.RIPGREP_PATH));
+ if (process.resourcesPath) candidates.push(path.resolve(process.resourcesPath, 'bin', binName));
+ candidates.push(path.resolve(__dirname, 'bin', binName));
  for (const candidate of candidates) {
   if (candidate && exists(candidate) && probe(candidate)) {
    if (!options.env && !options.existsSync && !options.runProbe) cachedRg = candidate;
@@ -490,9 +492,10 @@ async function findRipgrep(options = {}) {
   if (found.status === 0 && found.stdout) {
    for (const line of found.stdout.split(/\r?\n/)) {
     const trimmed = line.trim();
-    if (trimmed && exists(trimmed) && probe(trimmed)) {
-     if (!options.env && !options.existsSync && !options.runProbe) cachedRg = trimmed;
-     return trimmed;
+    const resolved = trimmed ? path.resolve(trimmed) : '';
+    if (resolved && exists(resolved) && probe(resolved)) {
+     if (!options.env && !options.existsSync && !options.runProbe) cachedRg = resolved;
+     return resolved;
     }
    }
   }
@@ -719,9 +722,23 @@ function runRg(exe, argv, ctx, delimiter, onChunk) {
   const timeoutMs = Math.max(1, Number(ctx.timeoutMs) || DEFAULTS.timeoutMs);
   const timer = setTimeout(() => { timedOut = true; killChild(child, ctx); }, timeoutMs);
   const deadline = performance.now() + timeoutMs;
+  const countMode = delimiter === 'count';
+  let countPhase = 0, pendingPath = null;
   const emit = () => {
    const bytes = parts.length === 1 ? parts[0] : Buffer.concat(parts, size);
    parts.length = size = 0;
+   if (countMode) {
+    if (countPhase === 0) {
+     pendingPath = bytes.toString('utf8');
+     countPhase = 1;
+     return;
+    }
+    const end = bytes.at(-1) === 13 ? bytes.length - 1 : bytes.length;
+    const filePath = pendingPath;
+    pendingPath = null;
+    countPhase = 0;
+    return onChunk({ path: filePath, count: bytes.toString('utf8', 0, end) }, stop);
+   }
    const end = delimiter === '\n' && bytes.at(-1) === 13 ? bytes.length - 1 : bytes.length;
    return onChunk(bytes.toString('utf8', 0, end), stop);
   };
@@ -732,7 +749,8 @@ function runRg(exe, argv, ctx, delimiter, onChunk) {
    for (let start = 0; start < data.length;) {
     if (stopped || cancelled || timedOut) return;
     if (performance.now() >= deadline) { timedOut = true; stop(); return; }
-    const index = data.indexOf(delimiter, start);
+    const sep = countMode ? (countPhase === 0 ? 0 : 10) : delimiter;
+    const index = data.indexOf(sep, start);
     const end = index === -1 ? data.length : index;
     size += end - start;
     raw += end - start + Number(index !== -1);
@@ -745,7 +763,7 @@ function runRg(exe, argv, ctx, delimiter, onChunk) {
   child.stderr.on('data', chunk => { if (stderr.length < 4096) stderr += chunk; });
   child.on('error', error => finish({ code: null, error, stderr, cancelled, timedOut, stopped }));
   child.on('close', code => {
-   if (!stopped && !cancelled && !timedOut && size) {
+   if (!stopped && !cancelled && !timedOut && size && (!countMode || countPhase === 1)) {
     if (performance.now() >= deadline) timedOut = true;
     else emit();
    }
@@ -795,14 +813,15 @@ function formatGrep(items, norm, state, maxBytes) {
  const chunks = [];
  let usedBytes = 48, shown = 0, lastFile = '', truncated = false;
  for (const item of items) {
+  const displayPath = formatDisplayPath(item.path);
   let block = '';
   if (norm.output_mode === 'files') {
-   block = `${shown ? '\n' : ''}${item.path}`;
+   block = `${shown ? '\n' : ''}${displayPath}`;
   } else if (norm.output_mode === 'count') {
-   block = `${shown ? '\n' : ''}${item.path}: ${item.count}`;
+   block = `${shown ? '\n' : ''}${displayPath}: ${item.count}`;
   } else {
    const lines = [];
-   if (item.path !== lastFile) lines.push(`${shown ? '\n' : ''}${item.path}`);
+   if (item.path !== lastFile) lines.push(`${shown ? '\n' : ''}${displayPath}`);
    for (const ctxLine of item.before || []) lines.push(`  ${ctxLine.line}- ${ctxLine.text}`);
    lines.push(`  Line ${item.line}: ${item.text}`);
    for (const ctxLine of item.after || []) lines.push(`  ${ctxLine.line}- ${ctxLine.text}`);
@@ -813,7 +832,7 @@ function formatGrep(items, norm, state, maxBytes) {
    if (shown === 0) {
     const avail = Math.max(64, maxBytes - usedBytes - footerReserve);
     if (norm.output_mode === 'content') {
-     const headerLine = `${item.path}\n`;
+     const headerLine = `${displayPath}\n`;
      const matchPrefix = `  Line ${item.line}: `;
      const headerCost = byteLen(headerLine);
      if (headerCost + 24 < avail) {
@@ -871,7 +890,7 @@ function formatGlob(paths, norm, state, maxBytes) {
  const out = [];
  let usedBytes = 0, truncated = false;
  for (const rel of paths) {
-  const line = `${out.length ? '\n' : ''}${rel}`;
+  const line = `${out.length ? '\n' : ''}${formatDisplayPath(rel)}`;
   const cost = byteLen(line);
   if (usedBytes + cost + footerReserve > maxBytes) {
    if (out.length === 0) {
@@ -920,7 +939,9 @@ async function grepFiles(params = {}, ctx = {}) {
   const typePatterns = rgTypePatterns(exe, norm.type);
   if (!typePatterns) return { error: `rg: unrecognized file type: ${norm.type}`, status: 'error', reason: 'invalid_input' };
   const baseName = path.basename(base.targetFile);
-  const matchesType = typePatterns.some(pat => globToRegex(pat)?.(baseName));
+  const fullTarget = posix(base.targetFile);
+  // Match ripgrep's case-sensitive --type globs identically for single-file and folder searches.
+  const matchesType = typePatterns.some(pat => globToRegex(pat, { caseFold: false })?.(pat.includes('/') ? fullTarget : baseName));
   if (!matchesType) {
    return formatGrep([], norm, { hasMore: false, cancelled: false, timedOut: false, incomplete: false }, Math.max(1024, Number(base.maxOutputBytes) || DEFAULTS.maxOutputBytes));
   }
@@ -940,7 +961,7 @@ async function grepFiles(params = {}, ctx = {}) {
   return base.cwd ? relPosix(base.cwd, abs) : cleanRel;
  };
 
- const delimiter = norm.output_mode === 'files' ? '\0' : '\n';
+ const delimiter = norm.output_mode === 'files' ? '\0' : norm.output_mode === 'count' ? 'count' : '\n';
  const run = await runRg(exe, argv, base, delimiter, (chunk, stop) => {
   if (!chunk) return;
   if (norm.output_mode === 'files') {
@@ -951,10 +972,8 @@ async function grepFiles(params = {}, ctx = {}) {
    return;
   }
   if (norm.output_mode === 'count') {
-   const sep = chunk.lastIndexOf('\0');
-   if (sep <= 0) return;
-   const filePart = chunk.slice(0, sep), count = Number(chunk.slice(sep + 1));
-   if (!Number.isFinite(count) || count <= 0) return;
+   const filePart = chunk.path, count = Number(chunk.count);
+   if (!filePart || !Number.isFinite(count) || count <= 0) return;
    const rel = toDisplayRel(filePart);
    if (!rel) return;
    if (items.length >= norm.limit) { hasMore = true; stop(); return false; }

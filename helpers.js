@@ -432,8 +432,9 @@ proto.runHelper = async function (parent, helper, config) {
    conv.turn.stopKept = 0;
    const images = [];
    for (const call of calls) {
-    const result = controller.signal.aborted ? TOOL_NOTES.cancelled : await this.helperTool(parent, helper, call);
-    const output = await this.ruleAfter(parent, conv.turn, conv.turn.ruleSteps?.get(call.id), typeof result === 'string' ? result : result.text, ruleAgent(helper));
+    const outcome = {};
+    const result = controller.signal.aborted ? TOOL_NOTES.cancelled : await this.helperTool(parent, helper, call, outcome);
+    const output = await this.ruleAfter(parent, conv.turn, conv.turn.ruleSteps?.get(call.id), typeof result === 'string' ? result : result.text, ruleAgent(helper), outcome);
     helper.messages.push({ role: 'tool', tool_call_id: call.id, content: output });
     if (result.images?.length) images.push(...result.images);
    }
@@ -476,7 +477,7 @@ proto.runHelper = async function (parent, helper, config) {
 };
 
 // A step of a helper: the tools of the chat's agent, run the same way, for this helper's own conversation.
-proto.helperTool = async function (parent, helper, call) {
+proto.helperTool = async function (parent, helper, call, outcome = null) {
  const conv = helper.conv, turn = conv.turn, name = call.function.name, cwd = this.cwd(conv);
  let args;
  try {
@@ -547,7 +548,22 @@ proto.helperTool = async function (parent, helper, call) {
   changed(parent);
  }
  const id = turn.tool = `${parent.id}-${helper.id}-${++this.tools}`;
- const stopped = new Promise(resolve => turn.controller.signal.addEventListener('abort', () => resolve(TOOL_NOTES.cancelled), { once: true }));
+ let abortedTool = false;
+ let removeAbortListener = null;
+ const stopped = new Promise(resolve => {
+  const onAbort = () => {
+   if (!abortedTool) {
+    abortedTool = true;
+    AgentTools.cancel(id);
+   }
+   resolve(TOOL_NOTES.cancelled);
+  };
+  if (turn.controller.signal.aborted) onAbort();
+  else {
+   turn.controller.signal.addEventListener('abort', onAbort, { once: true });
+   removeAbortListener = () => turn.controller.signal.removeEventListener('abort', onAbort);
+  }
+ });
  const browser = name.startsWith('browser_') ? panel : null;
  if (browser) {
   browser.chats?.add(conv);
@@ -555,11 +571,12 @@ proto.helperTool = async function (parent, helper, call) {
  }
  try {
   if (shared) return await this.runShared(conv, turn, { el: document.createElement('div'), content: document.createElement('div'), status: null }, { name, args, id, cwd, apart: browser ? conv : null, shared, stopped });
-  const done = await Promise.race([AgentTools.run(name, args, { id, cwd, apart: browser ? conv : null, panel: browser }), stopped]);
+  const done = await Promise.race([AgentTools.run(name, args, { id, cwd, apart: browser ? conv : null, panel: browser, outcome }), stopped]);
   return done;
  } catch (error) {
   return `Error: ${error.message}`;
  } finally {
+  removeAbortListener?.();
   turn.tool = '';
  }
 };

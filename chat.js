@@ -3273,7 +3273,7 @@ class Chat {
     const result = turn.controller.signal.aborted ? TOOL_NOTES.cancelled
      : this.heldForMessage(turn, call.function.name) ? TOOL_NOTES.notDone
      : await this.useTool(conv, turn, part.view, call, outcome);
-    const output = await this.ruleAfter(conv, turn, turn.ruleSteps?.get(call.id), typeof result === 'string' ? result : result.text);
+    const output = await this.ruleAfter(conv, turn, turn.ruleSteps?.get(call.id), typeof result === 'string' ? result : result.text, null, outcome);
     part.entry.steps.push({ role: 'tool', tool_call_id: call.id, content: output });
     conv.tokens += Math.ceil(output.length / CONTEXT.chars);
     if (this.proveStep(conv, call.function.name, call.function.arguments, output, outcome)) turn.work = (turn.work || 0) + 1;
@@ -4709,16 +4709,26 @@ class Chat {
 
  // After a step (PostToolUse, or PostToolUseFailure for one that failed: an error, a command's exit code other than 0).
  // → what the agent gets as the step's result: as it was, replaced by a rule, or with a rule's note after it.
- async ruleAfter(conv, turn, step, output, agent = null) {
+ async ruleAfter(conv, turn, step, output, agent = null, outcome = null) {
   if (!step || !window.Rules || typeof output !== 'string') return output;
   const notes = step.notes ? `\n\n${step.notes}` : '';
-  if (output === TOOL_NOTES.cancelled || UNDONE.has(output)) return output + notes;
-  const failed = /^Error\b/.test(output) || /^Exit code (?!0\b)/.test(output);
+  const searchMeta = outcome?.meta?.kind === 'search' ? outcome.meta : null;
+  if (output === TOOL_NOTES.cancelled || UNDONE.has(output) || searchMeta?.cancelled) return output + notes;
+  const failed = searchMeta
+   ? !searchMeta.worked
+   : (/^Error\b/.test(output) || /^Exit code (?!0\b)/.test(output));
   const facts = this.stepFacts(step.name, step.args, step);
   const shell = /^(Bash|PowerShell)$/.test(facts.tool_name);
+  const responseExtra = shell
+   ? { stdout: output.replace(/^Exit code 0[^\n]*\n?/, ''), stderr: '', interrupted: false, isImage: false }
+   : {
+    ...(facts.path ? { filePath: facts.path } : {}),
+    output: output.slice(0, 4000),
+    ...(searchMeta ? { partial: !!searchMeta.partial, ...(searchMeta.reason ? { reason: searchMeta.reason } : {}) } : {}),
+   };
   facts.extra = failed
-   ? { error: output.slice(0, 4000) }
-   : { tool_response: shell ? { stdout: output.replace(/^Exit code 0[^\n]*\n?/, ''), stderr: '', interrupted: false, isImage: false } : facts.path ? { filePath: facts.path, output: output.slice(0, 4000) } : { output: output.slice(0, 4000) } };
+   ? { error: output.slice(0, 4000), ...(searchMeta?.reason ? { reason: searchMeta.reason } : {}) }
+   : { tool_response: responseExtra };
   const got = await this.rules(conv, turn, failed ? 'PostToolUseFailure' : 'PostToolUse', facts, agent);
   if (!got) return output + notes;
   const names = got.acted.map(item => item.name);

@@ -108,7 +108,7 @@ const SCHEMAS = [
   pattern: { type: 'string', description: 'Glob pattern, e.g. "**/*.js"' },
   path: { type: 'string', description: 'Folder, project by default' },
   hidden: { type: 'boolean', description: 'Include dotfiles (not secrets)' },
-  no_ignore: { type: 'boolean', description: 'Include .gitignore files' },
+  no_ignore: { type: 'boolean', description: 'Include files ignored by .gitignore' },
   limit: { type: 'integer', description: 'Max files, 100, max 500' },
  }, ['pattern']),
  fn('git', 'Run git in the project folder, for example ["status"], ["switch", "-c", "feature/dark-theme"], ["commit", "-m", "…"], ["log", "--oneline", "-10"]. For a project, as the instructions on Git and branches say: a branch of its own for each feature or fix, each checked step committed there; a repository started only after the user said yes to it; finished branches merged into the main branch only for a release, offered with ask_user and done on the user\'s yes; never push, clone or install Git unless the user says so. Stage only this task\'s own changes, preserving pre-existing edits and other agents\' work.', {
@@ -394,8 +394,8 @@ const PATHS = WINDOWS ? {
  part: part => part.toLowerCase(),
  key: path => path.toLowerCase(),
 } : {
- sep: '/', split: /\/+/, home: /^~(\/|$)/, here: /^\.\//, trailing: /(?<=.)[\\/]+$/,
- norm: path => path.replace(/\\/g, '/').replace(/\/+$/, ''),
+ sep: '/', split: /\/+/, home: /^~(\/|$)/, here: /^\.\//, trailing: /(?<=.)\/+$/,
+ norm: path => path.replace(/\/+$/, ''),
  absolute: path => path.startsWith('/'),
  part: part => part,
  key: path => path,
@@ -824,7 +824,7 @@ const commandPlaces = WINDOWS ? shellTargets : posixTargets;
 
 // A path as a chip: named by its last part, with the whole path to hover over; the home folder and the project have
 // names of their own, and a wildcard keeps the folder it looks in.
-const partsOf = path => path.replace(HOME, '').split(/[\\/]/).filter(part => part && part !== '.');
+const partsOf = path => path.replace(HOME, '').split(PATHS.split).filter(part => part && part !== '.');
 
 function place(path, cwd) {
  const raw = String(path).replace(PATHS.trailing, ''), parts = partsOf(raw), last = parts.at(-1);
@@ -1034,7 +1034,7 @@ function relative(cwd, path) {
  if (!PATHS.absolute(raw)) return raw.replace(PATHS.here, '');
  if (!inside(cwd, raw)) return raw;
  const full = resolve(cwd, raw);
- return full.slice(norm(cwd).length).replace(/^[\\/]+/, '') || '.';
+ return full.slice(norm(cwd).length).replace(WINDOWS ? /^[\\/]+/ : /^\/+/, '') || '.';
 }
 
 // What the card asking for approval shows: a headline in plain words (the agent's own sentence for commands and
@@ -1045,7 +1045,7 @@ function describe(name, args, cwd, apart = null, panel = null) {
  // A change to an entry of the user's own calendar (calendar-agent.js): what and when, as it stands now.
  if (name === 'calendar') return { kind: 'calendar', title: I18n.t(`approve.calendar.${args.action}`), effect: 'change', places: [], quote: `“${String(args.title || '')}” · ${String(args.when || '')}` };
  const purpose = typeof args.description === 'string' ? args.description.trim() : '';
- const file = { kind: 'file', label: String(args.path || '').split(/[\\/]/).filter(Boolean).pop() || String(args.path || ''), title: relative(cwd, args.path || '.') };
+ const file = { kind: 'file', label: String(args.path || '').split(PATHS.split).filter(Boolean).pop() || String(args.path || ''), title: relative(cwd, args.path || '.') };
  const site = url => ({ kind: 'site', label: host(url), title: url });
  switch (name) {
   case SHELL.tool: {

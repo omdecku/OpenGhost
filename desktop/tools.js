@@ -207,9 +207,10 @@ const inPrivateStore = file => {
  return within(pathKey(full), pathKey(root)) || within(pathKey(physical(full)), pathKey(physical(root)));
 };
 
+const HOME_RE = process.platform === 'win32' ? /^~(?=$|[\\/])/ : /^~(?=$|\/)/;
 function resolvePath(cwd, file) {
  if (typeof file !== 'string' || !file.trim()) throw Object.assign(new Error('path is empty'), { plain: true });
- const clean = file.trim().replace(/^~(?=$|[\\/])/, os.homedir());
+ const clean = file.trim().replace(HOME_RE, os.homedir());
  const full = path.resolve(cwd, clean);
  if (inPrivateStore(full)) throw Object.assign(new Error('Application data is private and cannot be opened from a folder.'), { plain: true });
  if (!ownChat(cwd, full)) throw Object.assign(new Error('That folder belongs to another chat. A chat without a project folder works only in its own folder.'), { plain: true });
@@ -507,7 +508,17 @@ function extractDenyPolicy(rules, cwd, action = '', { risky = false, target = ''
    if (!folder) { usable = false; continue; }
    if (!current) current = folder;
    else if (folderInside(folder, current)) current = folder;
-   else if (!folderInside(current, folder)) { usable = false; continue; }
+   else if (!folderInside(current, folder)) {
+    // Two disjoint inFolder AND-conditions can never match the same path unless they alias via symlinks.
+    let disjoint = false;
+    try {
+     const realA = physical(folder), realB = physical(current);
+     disjoint = !!realA && !!realB && !folderInside(realA, realB) && !folderInside(realB, realA);
+    } catch { disjoint = false; }
+    if (disjoint) { inapplicable = true; break; }
+    usable = false;
+    continue;
+   }
   }
   if (inapplicable) continue;
   if (hasDeny) {
