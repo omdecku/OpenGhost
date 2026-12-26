@@ -1538,6 +1538,125 @@ function loadRendererScript(file, sandbox) {
   assert.ok(!args.includes('!/chats/mine'), 'Linux rg args must keep ownChat folder');
  });
 
+ await check('final-audit #1: globToRegex is ReDoS-safe and preserves glob semantics', () => {
+  const evil = ('**a').repeat(8) + 'b';
+  const matcher = Search.globToRegex(evil);
+  assert.equal(typeof matcher, 'function');
+  const started = Date.now();
+  assert.equal(matcher('a'.repeat(120)), false);
+  assert.equal(matcher('a'.repeat(120) + 'b'), true);
+  assert.ok(Date.now() - started < 200, `ReDoS glob took too long: ${Date.now() - started}ms`);
+
+  // Excessive brace expansion is rejected cleanly instead of blowing up memory/CPU.
+  assert.equal(Search.globToRegex('{a,b}'.repeat(10)), null);
+  assert.equal(Search.globToRegex('[]'), null);
+  assert.equal(Search.globToRegex('[!a-c].js')('d.js'), true);
+  assert.equal(Search.globToRegex('[!a-c].js')('b.js'), false);
+  assert.equal(Search.globToRegex('a/**/b.js')('a/b.js'), true);
+  assert.equal(Search.globToRegex('a/**/b.js')('a/x/y/b.js'), true);
+  assert.equal(Search.globToRegex('a/**/b.js')('a/xb.js'), false);
+ });
+
+ await check('final-audit #2: absolute path with ".." cannot bypass Ask approval in AgentTools', () => {
+  for (const [platform, cwd, escaped, stayed] of [
+   ['win32', 'C:\\work\\proj', 'C:\\work\\proj\\..\\outside\\leak.txt', 'C:\\work\\proj\\sub\\..\\ok.txt'],
+   ['linux', '/tmp/proj', '/tmp/proj/../outside/leak.txt', '/tmp/proj/sub/../ok.txt'],
+  ]) {
+   const sb = { window: {}, console, Set, Map, RegExp, Date, JSON, Math, Number, String, Boolean, Array, Object, Error, Promise };
+   sb.window = sb;
+   sb.I18n = { t: k => k };
+   sb.openghost = { platform, tools: {} };
+   loadRendererScript('agent-tools.js', sb);
+   const A = sb.AgentTools;
+   assert.equal(A.inside(cwd, escaped), false, `${platform}: escaped path must not be inside`);
+   assert.equal(A.inside(cwd, stayed), true, `${platform}: normalized inner path must be inside`);
+   for (const tool of ['grep', 'glob', 'read_file', 'list_files']) {
+    assert.equal(A.needsApproval(tool, { pattern: 'x', path: escaped }, { mode: 'ask', cwd }), true, `${platform} ${tool} ask escaped`);
+    assert.equal(A.needsApproval(tool, { pattern: 'x', path: stayed }, { mode: 'ask', cwd }), false, `${platform} ${tool} ask stayed`);
+   }
+  }
+ });
+
+ await check('final-audit #3 & #4: helpers.js preserves outcome for PlanProof and Send now cuts/holds grep & glob', async () => {
+  const cancelledIds = [];
+  let releaseRun = null;
+  let nextResult = null;
+  const sb = {
+   window: {}, console, Set, Map, RegExp, Date, JSON, Math, Number, String, Boolean, Array, Object, Error, Promise,
+   AbortController, setTimeout, clearTimeout, queueMicrotask,
+   I18n: { t: k => k },
+   AgentLine: { show() {}, deed: () => ({ verb: 'search', what: '' }) },
+   Usage: { parts: () => null },
+   Skills: { blocks: () => '' },
+   Providers: {},
+   document: { createElement: () => ({ classList: { add() {}, remove() {}, toggle() {} }, append() {}, querySelector: () => null }) },
+  };
+  sb.window = sb;
+  sb.openghost = {
+   platform: process.platform,
+   tools: {
+    run: () => nextResult !== null ? Promise.resolve(nextResult) : new Promise(r => { releaseRun = r; }),
+    cancel: id => { cancelledIds.push(id); if (releaseRun) { const fn = releaseRun; releaseRun = null; fn({ status: 'cancelled', cancelled: true, shown: 0, text: '(Search cancelled.)' }); } },
+   },
+  };
+  loadRendererScript('agent-tools.js', sb);
+  sb.AgentTools = sb.window.AgentTools;
+  loadRendererScript('agent-plan.js', sb);
+  sb.AgentPlan = sb.window.AgentPlan;
+  loadRendererScript('plan-proof.js', sb);
+  sb.PlanProof = sb.window.PlanProof;
+  loadRendererScript('chat.js', sb);
+  sb.Chat = sb.window.Chat;
+  loadRendererScript('helpers.js', sb);
+
+  const chat = Object.create(sb.Chat.prototype);
+  Object.assign(chat, {
+   settings: { mode: 'auto' },
+   library: { permissions: async () => [] },
+   tools: 0,
+   helpersOn: true,
+   cwd: () => root,
+   modeOf: () => 'auto',
+   attachedFiles: () => ({}),
+   seat: () => null,
+   browserOf: () => null,
+   ruleBefore: async () => null,
+   rulePermission: async () => null,
+   say() {},
+   showGhost() {},
+  });
+  const conv = { id: 'c1', record: { id: 'c1', folder: root } };
+  const view = { status: {} };
+
+  // #3: helpers.js wrapper forwards 5th argument `outcome` so timeout-with-0-hits reaches PlanProof intact.
+  nextResult = { status: 'partial', reason: 'timeout', timedOut: true, incomplete: true, shown: 0, empty: false, text: '(Search timed out after 30 s; results may be incomplete.)' };
+  const turn1 = { controller: new AbortController(), queue: [], approvals: new Set(), step: new AbortController() };
+  const outcome = {};
+  const text = await chat.useTool(conv, turn1, view, { id: 'call-1', function: { name: 'grep', arguments: JSON.stringify({ pattern: 'x' }) } }, outcome);
+  assert.equal(outcome.notDone, true, 'helpers.js wrapper must preserve outcome.notDone');
+  assert.equal(outcome.meta?.worked, false, 'helpers.js wrapper must preserve outcome.meta.worked');
+  assert.equal(outcome.meta?.empty, false, 'helpers.js wrapper must preserve outcome.meta.empty');
+  const proof = sb.PlanProof.read('grep', JSON.stringify({ pattern: 'x' }), text, { worked: outcome.meta.worked, meta: outcome.meta });
+  assert.equal(proof.worked, false);
+  assert.equal(proof.empty, false);
+  assert.equal(proof.shown, 0);
+
+  // #4: Send now cancels an in-flight grep and holds queued glob calls.
+  nextResult = null;
+  const turn2 = { controller: new AbortController(), queue: [], approvals: new Set(), step: new AbortController() };
+  conv.turn = turn2;
+  const inFlight = chat.useTool(conv, turn2, view, { id: 'call-2', function: { name: 'grep', arguments: JSON.stringify({ pattern: 'slow' }) } }, {});
+  await new Promise(r => setTimeout(r, 15));
+  assert.ok(turn2.tool, 'grep call should be active');
+  turn2.queue.push('stop and do something else');
+  chat.sendNow(conv);
+  const cutResult = await inFlight;
+  assert.equal(cancelledIds.length, 1, 'Send now must call AgentTools.cancel on running grep');
+  assert.match(String(cutResult), /new message|stopped|interrupted/i);
+  assert.equal(chat.heldForMessage(turn2, 'grep'), true, 'Send now must hold queued grep');
+  assert.equal(chat.heldForMessage(turn2, 'glob'), true, 'Send now must hold queued glob');
+ });
+
  console.log(`search-tools: ${passed} passed, ${failed} failed${skipped ? `, ${skipped} skipped (rg not in PATH)` : ''}`);
  if (failed) process.exit(1);
 })();

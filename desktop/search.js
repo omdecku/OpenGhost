@@ -109,27 +109,14 @@ function fitUtf8(text, maxBytes) {
  return `${str.slice(0, lo)}…`;
 }
 
-function globBodyToRegex(src, depth = 0) {
+const MAX_BRACE_EXPANSIONS = 64;
+
+function expandBraces(src, depth = 0) {
  if (depth > 4) return null;
- let out = '';
+ let results = [''];
  for (let i = 0; i < src.length; i++) {
   const ch = src[i];
-  if (ch === '*') {
-   if (src[i + 1] === '*') {
-    if (src[i + 2] === '/') { out += '(?:.*/)?'; i += 2; }
-    else { out += '.*'; i += 1; }
-   } else out += '[^/]*';
-  } else if (ch === '?') {
-   out += '[^/]';
-  } else if (ch === '[') {
-   const close = src.indexOf(']', i + 1);
-   if (close === -1) return null;
-   let inner = src.slice(i + 1, close);
-   if (!inner) return null;
-   if (inner.startsWith('!')) inner = `^${inner.slice(1)}`;
-   out += `[${inner}]`;
-   i = close;
-  } else if (ch === '{') {
+  if (ch === '{') {
    let level = 1, start = i + 1, j = i + 1;
    const parts = [];
    while (j < src.length && level > 0) {
@@ -144,21 +131,150 @@ function globBodyToRegex(src, depth = 0) {
     j += 1;
    }
    if (level !== 0) return null;
-   const alts = [];
+   const expanded = [];
    for (const part of parts) {
-    const sub = globBodyToRegex(part, depth + 1);
-    if (sub === null) return null;
-    alts.push(sub);
+    const sub = expandBraces(part, depth + 1);
+    if (!sub) return null;
+    for (const s of sub) {
+     expanded.push(s);
+     if (expanded.length > MAX_BRACE_EXPANSIONS) return null;
+    }
    }
-   out += `(?:${alts.join('|')})`;
+   const next = [];
+   for (const prefix of results) {
+    for (const suffix of expanded) {
+     next.push(prefix + suffix);
+     if (next.length > MAX_BRACE_EXPANSIONS) return null;
+    }
+   }
+   results = next;
    i = j - 1;
   } else if (ch === '}') {
    return null;
   } else {
-   out += ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+   for (let k = 0; k < results.length; k++) results[k] += ch;
   }
  }
- return out;
+ return results;
+}
+
+function compileCharClass(inner, fold) {
+ if (!inner) return null;
+ let negate = false, pos = 0;
+ if (inner[0] === '!' || inner[0] === '^') { negate = true; pos = 1; }
+ if (pos >= inner.length) return null;
+ const chars = new Set();
+ const ranges = [];
+ while (pos < inner.length) {
+  let c = inner[pos];
+  if (c === '\\' && pos + 1 < inner.length) { pos += 1; c = inner[pos]; }
+  const start = fold ? c.toLowerCase() : c;
+  if (pos + 2 < inner.length && inner[pos + 1] === '-') {
+   pos += 2;
+   let endCh = inner[pos];
+   if (endCh === '\\' && pos + 1 < inner.length) { pos += 1; endCh = inner[pos]; }
+   const end = fold ? endCh.toLowerCase() : endCh;
+   if (start <= end) ranges.push([start.charCodeAt(0), end.charCodeAt(0)]);
+  } else {
+   chars.add(start);
+  }
+  pos += 1;
+ }
+ return ch => {
+  if (ch === '/') return false;
+  let hit = chars.has(ch);
+  if (!hit && ranges.length) {
+   const code = ch.charCodeAt(0);
+   for (const [lo, hi] of ranges) if (code >= lo && code <= hi) { hit = true; break; }
+  }
+  return negate ? !hit : hit;
+ };
+}
+
+function tokenizeGlobBranch(branch, fold) {
+ const tokens = [];
+ for (let i = 0; i < branch.length; i++) {
+  const ch = branch[i];
+  if (ch === '*') {
+   if (branch[i + 1] === '*') {
+    if (branch[i + 2] === '/') { tokens.push({ kind: 'globstarSlash' }); i += 2; }
+    else { tokens.push({ kind: 'globstar' }); i += 1; }
+   } else {
+    tokens.push({ kind: 'star' });
+   }
+  } else if (ch === '?') {
+   tokens.push({ kind: 'any' });
+  } else if (ch === '[') {
+   const close = branch.indexOf(']', i + 1);
+   if (close === -1) return null;
+   const test = compileCharClass(branch.slice(i + 1, close), fold);
+   if (!test) return null;
+   tokens.push({ kind: 'class', test });
+   i = close;
+  } else {
+   tokens.push({ kind: 'lit', ch: fold ? ch.toLowerCase() : ch });
+  }
+ }
+ return tokens;
+}
+
+// Thompson NFA simulation: guaranteed O(str.length * tokens.length) with zero catastrophic backtracking (no ReDoS).
+function matchGlobTokens(tokens, str) {
+ const m = tokens.length;
+ // State encoding: 0..m = before token t (m = accept); m+1..2m = inside globstarSlash consuming prefix for token t-(m+1).
+ const stateCount = 2 * m + 1;
+ let curr = new Uint8Array(stateCount);
+ let next = new Uint8Array(stateCount);
+ const addEpsilon = (set, start) => {
+  const stack = [start];
+  while (stack.length) {
+   const s = stack.pop();
+   if (set[s]) continue;
+   set[s] = 1;
+   if (s < m) {
+    const k = tokens[s].kind;
+    if (k === 'star' || k === 'globstar' || k === 'globstarSlash') stack.push(s + 1);
+   }
+  }
+ };
+ addEpsilon(curr, 0);
+ for (let i = 0; i < str.length; i++) {
+  const ch = str[i];
+  next.fill(0);
+  let anyActive = false;
+  for (let s = 0; s < stateCount; s++) {
+   if (!curr[s]) continue;
+   if (s > m) {
+    const t = s - (m + 1);
+    next[s] = 1;
+    anyActive = true;
+    if (ch === '/') addEpsilon(next, t + 1);
+    continue;
+   }
+   if (s === m) continue;
+   const tok = tokens[s];
+   if (tok.kind === 'star') {
+    if (ch !== '/') { addEpsilon(next, s); anyActive = true; }
+   } else if (tok.kind === 'globstar') {
+    addEpsilon(next, s);
+    anyActive = true;
+   } else if (tok.kind === 'globstarSlash') {
+    next[m + 1 + s] = 1;
+    anyActive = true;
+    if (ch === '/') addEpsilon(next, s + 1);
+   } else if (tok.kind === 'any') {
+    if (ch !== '/') { addEpsilon(next, s + 1); anyActive = true; }
+   } else if (tok.kind === 'class') {
+    if (tok.test(ch)) { addEpsilon(next, s + 1); anyActive = true; }
+   } else if (tok.ch === ch) {
+    addEpsilon(next, s + 1);
+    anyActive = true;
+   }
+  }
+  if (!anyActive) return false;
+  const tmp = curr; curr = next; next = tmp;
+ }
+ return curr[m] === 1;
 }
 
 function globToRegex(pattern) {
@@ -169,12 +285,21 @@ function globToRegex(pattern) {
  if (!raw) return null;
  const anchored = hasRootPrefix || raw.includes('/');
  const collapsed = raw.replace(/\*{3,}/g, '**').replace(/(?:\*\*\/){2,}/g, '**/');
- const body = globBodyToRegex(collapsed);
- if (body === null) return null;
- try {
-  const re = new RegExp(`^${body}$`, POSIX_CASE_FOLD ? 'i' : '');
-  return rel => re.test(anchored ? posix(rel) : path.posix.basename(posix(rel)));
- } catch { return null; }
+ const branches = expandBraces(collapsed);
+ if (!branches) return null;
+ const fold = POSIX_CASE_FOLD;
+ const compiled = [];
+ for (const branch of branches) {
+  const tokens = tokenizeGlobBranch(branch.replace(/\*{3,}/g, '**').replace(/(?:\*\*\/){2,}/g, '**/'), fold);
+  if (!tokens) return null;
+  compiled.push(tokens);
+ }
+ return rel => {
+  const candidate = anchored ? posix(rel) : path.posix.basename(posix(rel));
+  const value = fold ? candidate.toLowerCase() : candidate;
+  for (const tokens of compiled) if (matchGlobTokens(tokens, value)) return true;
+  return false;
+ };
 }
 
 function keyOf(ctx, value) {
@@ -1003,6 +1128,7 @@ module.exports = {
  PROTECTED_PATH,
  isProtectedPath,
  isProtectedTarget,
+ globToRegex,
  withinScope,
  findRipgrep,
  parseRgJsonLine,

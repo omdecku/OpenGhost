@@ -173,7 +173,7 @@ const UNDONE = new Set([TOOL_NOTES.declined, TOOL_NOTES.cancelled, TOOL_NOTES.me
 // What a message sent now may cut short: reading from the internet and steps in the browser, as Claude Code does; a
 // command, or a call of a connected service (MCP), goes on in the background instead (Chat.keepRunning). Every other step (a file written, a note, the plan) is
 // quick and changes something: it is let finish, so what it did is not lost and the agent learns its real result.
-const CUT_FOR_MESSAGE = new Set(['web_search', 'fetch_url', 'find_media']);
+const CUT_FOR_MESSAGE = new Set(['web_search', 'fetch_url', 'find_media', 'grep', 'glob']);
 const cuttable = name => !!name && (name === AgentTools.shell || name.startsWith('browser_') || CUT_FOR_MESSAGE.has(name) || !!window.MCP?.isTool?.(name));
 const goesOn = name => name === AgentTools.shell || !!window.MCP?.isTool?.(name);
 const FOR_MESSAGE = new Set([TOOL_NOTES.message, TOOL_NOTES.browserMessage, TOOL_NOTES.cut, TOOL_NOTES.notDone, TOOL_NOTES.background, TOOL_NOTES.backgroundCall]);

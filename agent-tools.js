@@ -402,23 +402,42 @@ const PATHS = WINDOWS ? {
 };
 const norm = PATHS.norm;
 
+function collapseParts(raw) {
+ const normalized = norm(raw);
+ const floor = WINDOWS && normalized.startsWith('\\\\') ? 4 : 1;
+ const rawParts = normalized ? normalized.split(PATHS.sep) : [''];
+ const parts = rawParts.slice(0, floor);
+ for (let i = floor; i < rawParts.length; i += 1) {
+  const part = rawParts[i];
+  if (!part || part === '.') continue;
+  if (part === '..') { if (parts.length > floor) parts.pop(); }
+  else parts.push(part);
+ }
+ return { parts, floor };
+}
+
+function formatParts(parts) {
+ if (!WINDOWS && parts.length === 1 && parts[0] === '') return '/';
+ return parts.join(PATHS.sep);
+}
+
 function resolve(cwd, path) {
  const raw = String(path ?? '.').trim() || '.';
- if (PATHS.absolute(raw)) return raw;
+ if (PATHS.absolute(raw)) return formatParts(collapseParts(raw).parts);
  if (PATHS.home.test(raw)) return null;
- const parts = norm(cwd).split(PATHS.sep);
+ const { parts, floor } = collapseParts(cwd);
  for (const part of raw.split(PATHS.split)) {
   if (!part || part === '.') continue;
-  if (part === '..') parts.pop();
+  if (part === '..') { if (parts.length > floor) parts.pop(); }
   else parts.push(PATHS.part(part));
  }
- return parts.join(PATHS.sep);
+ return formatParts(parts);
 }
 
 function inside(cwd, path) {
  const full = resolve(cwd, path);
  if (!full || !cwd) return false;
- const root = norm(cwd), target = norm(full);
+ const root = norm(resolve(cwd, '.')), target = norm(full);
  return target === root || target.startsWith(`${root}${PATHS.sep}`);
 }
 
@@ -1013,7 +1032,9 @@ function approvalRule(name, args, { cwd = '', apart = null, panel = null } = {})
 function relative(cwd, path) {
  const raw = String(path ?? '.').trim() || '.';
  if (!PATHS.absolute(raw)) return raw.replace(PATHS.here, '');
- return inside(cwd, raw) ? raw.slice(norm(cwd).length).replace(/^[\\/]+/, '') || '.' : raw;
+ if (!inside(cwd, raw)) return raw;
+ const full = resolve(cwd, raw);
+ return full.slice(norm(cwd).length).replace(/^[\\/]+/, '') || '.';
 }
 
 // What the card asking for approval shows: a headline in plain words (the agent's own sentence for commands and

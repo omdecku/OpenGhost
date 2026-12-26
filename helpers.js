@@ -147,9 +147,9 @@ proto.toolSchemas = function toolSchemas(conv = null) {
 };
 
 const useTool = proto.useTool;
-proto.useTool = function (conv, turn, view, call) {
+proto.useTool = function (conv, turn, view, call, ...rest) {
  const name = call.function.name;
- if (!OWN.has(name)) return useTool.call(this, conv, turn, view, call);
+ if (!OWN.has(name)) return useTool.call(this, conv, turn, view, call, ...rest);
  let args;
  try {
   args = JSON.parse(call.function.arguments || '{}') || {};
