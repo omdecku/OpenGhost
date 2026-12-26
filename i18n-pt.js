@@ -158,6 +158,8 @@ window.I18nMore.pt = {
  'approve.edit': 'Editar arquivo',
  'approve.read': 'Ler arquivo fora do projeto',
  'approve.list': 'Ver pasta fora do projeto',
+ 'approve.grep': 'Pesquisar em arquivos',
+ 'approve.glob': 'Localizar arquivos',
  'approve.pdf': 'Ver páginas de um PDF fora do projeto',
  'approve.video': 'Ver vídeo fora do projeto',
  'approve.frames': 'Salvar quadros de um vídeo',

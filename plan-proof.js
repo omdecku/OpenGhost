@@ -127,9 +127,10 @@ const PlanProof = {
 
  // What one finished tool call shows of the work. `place` turns a path the agent named into the file's own place;
  // `worked`: the call did what it was asked to.
- read(name, rawArgs, output, { place = p => p, worked = true, shell = '', check = null } = {}) {
+ read(name, rawArgs, output, { place = p => p, worked = true, shell = '', check = null, meta = null } = {}) {
   const args = typeof rawArgs === 'string' ? parse(rawArgs) : rawArgs || {};
   const text = typeof output === 'string' ? output : '';
+  const machine = meta && typeof meta === 'object' ? meta : null;
   const file = value => value ? { path: place(String(value)), shown: String(value) } : null;
   if (name === 'write_file' || name === 'edit_file') {
    const at = worked && file(args.path);
@@ -138,10 +139,38 @@ const PlanProof = {
    // What the agent wrote itself it may quote without a page behind it.
    return { kind: 'change', ...at, how: name === 'write_file' && /^Created\b/.test(text) ? 'added' : 'changed', lines: lineCount(written), by: 'tool', text: written.slice(0, PROOF.page / 3) };
   }
+  if (name === 'grep' || name === 'glob') {
+   const at = file(args.path || '.');
+   if (!at) return null;
+   const search = machine && machine.kind === 'search' && machine.scope === 'local';
+   const cancelled = search ? machine.cancelled === true : /^\(Search cancelled\.\)$/m.test(text);
+   const timedOut = search ? machine.timedOut === true : /^\(Search timed out after 30 s; results may be incomplete\.\)$/m.test(text);
+   const incomplete = search
+    ? machine.incomplete === true || machine.limited === true || machine.scanIncomplete === true || machine.partial === true
+    : timedOut || /^\((?:Incomplete result: (?:some unreadable files were skipped\.|raw search output limit reached\. .*)|Showing first \d+; more (?:matches|files) exist\. Narrow .*|Match output shortened to fit the 32 KB limit\.|Scan capped at \d+ files; .*|Search stopped at the read limit; results may be incomplete\. Narrow the path or pattern\.)\)$/m.test(text);
+   const shown = search && Number.isFinite(Number(machine.shown)) ? Number(machine.shown) : null;
+   let empty;
+   if (search) empty = typeof machine.empty === 'boolean' ? machine.empty : shown === 0;
+   else if (name === 'glob') {
+    const body = text.trim();
+    empty = !body || body === '(no matches)' || body === '(no files found)' || !body.split(/\r?\n/).some(line => line.trim() && !/^\(.*\)$/.test(line.trim()));
+   } else {
+    empty = /^(?:Found 0\s+(?:matches|files)|Found matches in 0\s+files|Showing 0\b|\(no matches\))/m.test(text)
+     || !/^(?:Found [1-9]\d*\+?\s+(?:matches|files)|Found matches in [1-9]\d*\+?\s+files|Showing [1-9]|  Line \d+:)/m.test(text);
+   }
+   if (!worked && !cancelled && !timedOut && !incomplete) return null;
+   // A search is recorded as a search, never as verified reading: zero, partial, timed out or cancelled
+   // results stay visible in the journal without turning a useful partial answer into an error.
+   return {
+    kind: 'searched', ...at, folder: name === 'glob', search: name, scope: 'local', shown,
+    empty, incomplete, timedOut, cancelled, partial: incomplete || timedOut, worked: !!worked,
+   };
+  }
   if (['read_file', 'pdf_pages', 'video_frames', 'list_files'].includes(name)) {
-   const at = worked && file(args.path || (name === 'list_files' ? '.' : ''));
+   const folder = name === 'list_files';
+   const at = worked && file(args.path || (folder ? '.' : ''));
    // What a file read says may be quoted in the answer as well as a page.
-   return at ? { kind: 'look', ...at, folder: name === 'list_files', text: name === 'read_file' ? text.slice(0, PROOF.page / 3) : '' } : null;
+   return at ? { kind: 'look', ...at, folder, text: name === 'read_file' ? text.slice(0, PROOF.page / 3) : '' } : null;
   }
   if (name === shell || name === 'git') {
    const command = name === 'git' ? `git ${[].concat(args.args || []).join(' ')}` : String(args.command || '');
@@ -153,7 +182,11 @@ const PlanProof = {
   }
   if (name === 'fetch_url') return worked ? { kind: 'opened', url: String(args.url || ''), text: text.slice(0, PROOF.page) } : null;
   // What find_media gives is pictures and videos to show, not sources: its addresses are its own.
-  if (name === 'web_search' || name === 'find_media') return worked ? { kind: 'searched', media: name === 'find_media', text: text.slice(0, PROOF.page) } : null;
+  if (name === 'web_search' || name === 'find_media') return worked ? {
+   kind: 'searched', media: name === 'find_media', scope: name === 'find_media' ? 'media' : 'web',
+   ...(machine && Number.isFinite(Number(machine.shown)) ? { shown: Number(machine.shown), empty: machine.empty === true } : {}),
+   text: text.slice(0, PROOF.page),
+  } : null;
   if (name.startsWith('browser_')) {
    const url = /^URL: (\S+)/m.exec(text)?.[1] || (name === 'browser_read' ? /^(\S+:\/\/\S+)/.exec(text)?.[1] : '') || '';
    return { kind: 'page', action: name.slice(8), ok: !!worked, url, title: clean(/^Page: (.*)$/m.exec(text)?.[1] || ''), said: worked ? '' : clean(text).slice(0, 160), text: worked ? text.slice(0, PROOF.page) : '' };
@@ -340,7 +373,11 @@ const PlanProof = {
  sources(all, texts, given = [], { writ = false } = {}) {
   const out = { links: [], quotes: [] };
   const pagesOpened = all.filter(event => event.kind === 'opened' || (event.kind === 'page' && event.ok));
-  if (!pagesOpened.length && !all.some(event => event.kind === 'searched')) return out;
+  // Old logs predate the `scope` field: a searched event with a search name is a local grep/glob, never a web call.
+  const localSearch = event => event.kind === 'searched' && (event.scope
+   ? event.scope === 'local'
+   : event.search === 'grep' || event.search === 'glob');
+  if (!pagesOpened.length && !all.some(event => event.kind === 'searched' && !localSearch(event))) return out;
   // Code is no source: what is in its blocks is left out, and pictures shown are no sources either.
   const said = texts.join('\n').replace(/```[\s\S]*?```/g, ' ').replace(/`[^`\n]*`/g, ' ').replace(/!\[[^\]]*\]\([^)]*\)/g, ' ');
   const opened = new Set(pagesOpened.map(event => canon(event.url)));

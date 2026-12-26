@@ -1622,6 +1622,32 @@ function load() {
  manager?.loadFromDisk();
 }
 
+function allowedHooks(target = manager) {
+ if (!target) return { ok: true, hooks: [] };
+ try {
+  if (typeof target.ensureLoaded === 'function' && Array.isArray(target.entries) && typeof target.inspectInstalled === 'function') {
+   target.ensureLoaded();
+   const hooks = [];
+   for (const entry of target.entries) {
+    if (!entry || entry.enabled === false || !entry.hookChoice?.allowed) continue;
+    const info = target.inspectInstalled(entry);
+    if (info && info.enabled && info.hooks && info.hooksState === 'allowed') hooks.push(info.hooks);
+   }
+   return { ok: true, hooks };
+  }
+  const snap = target.snapshot();
+  const list = Array.isArray(snap?.plugins) ? snap.plugins : [];
+  return {
+   ok: true,
+   hooks: list
+    .filter(p => p && p.enabled && p.hooks && p.hooksState === 'allowed')
+    .map(p => p.hooks),
+  };
+ } catch {
+  return { ok: false, hooks: [] };
+ }
+}
+
 module.exports = {
  setup,
  load,
@@ -1630,4 +1656,5 @@ module.exports = {
  inspectBundle,
  parseGithubRef,
  replaceRootVars,
+ allowedHooks,
 };

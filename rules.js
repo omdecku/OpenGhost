@@ -85,6 +85,27 @@ function asClaude(name, args = {}, place = p => p) {
  if (name === 'write_file') return { tool_name: 'Write', tool_input: { file_path: place(a.path), content: String(a.content ?? '') } };
  if (name === 'edit_file') return { tool_name: 'Edit', tool_input: { file_path: place(a.path), old_string: String(a.old_string ?? ''), new_string: String(a.new_string ?? ''), replace_all: !!a.replace_all } };
  if (name === 'list_files') return { tool_name: 'Glob', tool_input: { pattern: '**/*', path: place(a.path || '.') } };
+ if (name === 'grep') {
+  const input = { pattern: String(a.pattern || ''), path: place(a.path || '.') };
+  if (a.include !== undefined && a.include !== '') input.glob = String(a.include);
+  if (a.type !== undefined && a.type !== '') input.type = String(a.type);
+  if (a.output_mode !== undefined) input.output_mode = a.output_mode === 'files' ? 'files_with_matches' : String(a.output_mode);
+  if (a.limit !== undefined) input.head_limit = a.limit;
+  if (a.offset !== undefined) input.offset = a.offset;
+  if (a.multiline) input.multiline = true;
+  if (Number(a.context) > 0) input['-C'] = a.context;
+  if (a.case_sensitive === false) input['-i'] = true;
+  if (a.literal === true) input.literal = true;
+  return { tool_name: 'Grep', tool_input: input };
+ }
+ if (name === 'glob') {
+  const input = { pattern: String(a.pattern || ''), path: place(a.path || '.') };
+  if (a.hidden) input.hidden = true;
+  if (a.no_ignore) input.no_ignore = true;
+  if (a.offset !== undefined) input.offset = a.offset;
+  if (a.limit !== undefined) input.limit = a.limit;
+  return { tool_name: 'Glob', tool_input: input };
+ }
  if (name === 'web_search') return { tool_name: 'WebSearch', tool_input: { query: String(a.query || '') } };
  if (name === 'fetch_url') return { tool_name: 'WebFetch', tool_input: { url: String(a.url || ''), prompt: '' } };
  if (name === 'ask_user') return { tool_name: 'AskUserQuestion', tool_input: { questions: a.questions || [] } };
@@ -106,6 +127,31 @@ function fromClaude(name, input, args) {
  if (name === 'write_file' || name === 'write_office') return { ...args, ...(input.file_path ? { path: input.file_path } : {}), ...(input.content !== undefined ? { content: input.content } : {}) };
  if (name === 'edit_file') return { ...args, ...(input.file_path ? { path: input.file_path } : {}), ...(input.old_string !== undefined ? { old_string: input.old_string } : {}), ...(input.new_string !== undefined ? { new_string: input.new_string } : {}), ...(input.replace_all !== undefined ? { replace_all: input.replace_all } : {}) };
  if (name === 'read_file') return { ...args, ...(input.file_path ? { path: input.file_path } : {}) };
+ if (name === 'grep') {
+  const out = { ...args };
+  if (input.pattern !== undefined) out.pattern = String(input.pattern);
+  if (input.path !== undefined) out.path = input.path;
+  if (input.glob !== undefined) out.include = input.glob;
+  if (input.type !== undefined) out.type = input.type;
+  if (input.output_mode !== undefined) out.output_mode = input.output_mode === 'files_with_matches' ? 'files' : input.output_mode;
+  if (input.head_limit !== undefined) out.limit = input.head_limit;
+  if (input.offset !== undefined) out.offset = input.offset;
+  if (input.multiline !== undefined) out.multiline = !!input.multiline;
+  if (input['-C'] !== undefined) out.context = input['-C'];
+  if (input['-i'] !== undefined) out.case_sensitive = !input['-i'];
+  if (input.literal !== undefined) out.literal = !!input.literal;
+  return out;
+ }
+ if (name === 'glob') {
+  const out = { ...args };
+  if (input.pattern !== undefined) out.pattern = String(input.pattern);
+  if (input.path !== undefined) out.path = input.path;
+  if (input.hidden !== undefined) out.hidden = !!input.hidden;
+  if (input.no_ignore !== undefined) out.no_ignore = !!input.no_ignore;
+  if (input.offset !== undefined) out.offset = input.offset;
+  if (input.limit !== undefined) out.limit = input.limit;
+  return out;
+ }
  if (name === 'web_search') return { ...args, ...(input.query ? { query: input.query } : {}) };
  if (name === 'fetch_url') return { ...args, ...(input.url ? { url: input.url } : {}) };
  if (name.startsWith('browser_')) return { ...args, ...input };
@@ -409,7 +455,7 @@ function stepFacts(name, args, { place = p => p, element = '', risky = false, cw
  if (input.file_path) facts.path = input.file_path;
  const paths = [];
  if (input.file_path) paths.push(input.file_path);
- if (claude.tool_name === 'Glob' && input.path) paths.push(input.path);
+ if ((claude.tool_name === 'Glob' || claude.tool_name === 'Grep') && input.path) paths.push(input.path);
  if (facts.command !== undefined) { if (cwd) paths.push(cwd); paths.push(...pathsIn(facts.command, place)); }
  if (name.startsWith('browser_') && (args?.path || args?.save_to)) paths.push(place(args.path || args.save_to));
  if (args?.save_to && !name.startsWith('browser_')) paths.push(place(args.save_to));

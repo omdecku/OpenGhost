@@ -157,6 +157,8 @@
  'approve.edit': '编辑文件',
  'approve.read': '读取项目外文件',
  'approve.list': '查看项目外文件夹',
+ 'approve.grep': '搜索文件内容',
+ 'approve.glob': '查找文件',
  'approve.pdf': '查看项目外 PDF 页面',
  'approve.video': '查看项目外视频',
  'approve.frames': '保存视频帧',

@@ -154,6 +154,8 @@
  'approve.edit': 'Modifier un fichier',
  'approve.read': 'Lire un fichier hors du projet',
  'approve.list': 'Regarder dans un dossier hors du projet',
+ 'approve.grep': 'Chercher dans les fichiers',
+ 'approve.glob': 'Trouver des fichiers',
  'approve.pdf': 'Regarder les pages d’un PDF hors du projet',
  'approve.video': 'Regarder une vidéo hors du projet',
  'approve.frames': 'Enregistrer des images d’une vidéo',

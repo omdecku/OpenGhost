@@ -79,7 +79,10 @@ function project(folder) {
  if (!data) return { file, rules: [] };
  if (data.error) return { file, rules: [], error: data.error };
  const hash = hashOf(file);
- return { file, rules: Array.isArray(data.rules) ? data.rules : [], hooks: data.hooks || null, trusted: !!hash && trustedHash(folder) === hash };
+ const trustData = readJson(TRUST());
+ const trustError = trustData && trustData.error ? trustData.error : null;
+ const trusted = !trustError && !!hash && !!trustData && trustData[trustKey(folder)] === hash;
+ return { file, rules: Array.isArray(data.rules) ? data.rules : [], hooks: data.hooks || null, trusted, ...(trustError ? { trustError } : {}) };
 }
 
 function writeProject(folder, rules) {

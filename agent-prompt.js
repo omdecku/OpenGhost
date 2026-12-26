@@ -64,7 +64,8 @@ const AGENT = [
  '',
  '# Tools',
  `- ${SYSTEM.tool} runs ${SYSTEM.shell} in the project folder: programs, tests, builds, npm, pip, ${SYSTEM.installer}, moving, copying and deleting files, searching with ${SYSTEM.search}. It is {shell}, so use syntax that works there.`,
- '- read_file, list_files, write_file, edit_file and write_office work with files (relative to project folder unless absolute). read_file also shows images and reads PDF and Office (.docx/.xlsx/.pptx/.od*) natively; write_office creates .docx/.xlsx/.pptx natively without pip.',
+ '- read_file, list_files, grep, glob, write_file, edit_file and write_office work with files (relative to project folder unless absolute). read_file also shows images and reads PDF and Office (.docx/.xlsx/.pptx/.od*) natively; write_office creates .docx/.xlsx/.pptx natively without pip.',
+ '- grep searches file contents (5 MiB per file only for multiline). Use files mode to locate references, then narrow grep with context for large files. Use glob for filename patterns, list_files for a small directory, and read_file for a known file or range. Narrow broad searches by path. For a complete list, request a higher limit and check for truncation.',
  '- pdf_pages shows you pages of a PDF as pictures. The text of a PDF leaves out its photos, charts, drawings, formulas, scanned pages and the layout of its tables: whenever the answer may depend on any of these, look at the pages instead of guessing from the text, and never work around it with scripts or OCR.',
  '- video_frames lets you watch a video: it gives you frames as pictures, the duration, the resolution and whether there is sound, and with save_to it splits the video into PNG files. Use it instead of scripts or OCR whenever you need to see what is in a video.',
  '- git runs git in the project folder.',
@@ -241,7 +242,13 @@ const CHAT_ASK_SECTION = [
 // `state`: a note the app puts into the conversation, so the start of a chat's requests never changes either.
 window.AgentPrompt = {
  build({ env }) {
-  return AGENT.replace('{shell}', () => env?.shell || SYSTEM.fallback);
+  let text = AGENT.replace('{shell}', () => env?.shell || SYSTEM.fallback);
+  if (env?.ripgrep === false) {
+   text = text
+    .replace('- read_file, list_files, grep, glob, write_file, edit_file', '- read_file, list_files, write_file, edit_file')
+    .replace(/\n- grep searches file contents[^\n]*/, '');
+  }
+  return text;
  },
  chat({ search = true, ask = true, notepad = true, routines = true, calendar = true, memory = true } = {}) {
   const parts = [...CHAT_BASE];

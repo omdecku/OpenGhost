@@ -157,6 +157,8 @@ const STRINGS = {
   'approve.edit': 'Edit a file',
   'approve.read': 'Read a file outside the project',
   'approve.list': 'Look into a folder outside the project',
+  'approve.grep': 'Search files',
+  'approve.glob': 'Find files',
   'approve.pdf': 'Look at the pages of a PDF outside the project',
   'approve.video': 'Watch a video outside the project',
   'approve.frames': 'Save frames from a video',

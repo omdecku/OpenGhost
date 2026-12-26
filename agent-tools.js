@@ -92,6 +92,25 @@ const SCHEMAS = [
   path: { type: 'string', description: 'Folder to list, the project folder by default' },
   depth: { type: 'integer', description: 'How many levels deep, 2 by default, 6 at most' },
  }),
+ fn('grep', 'Search file contents (5 MiB per file only for multiline). Skips heavy folders and secrets.', {
+  pattern: { type: 'string', description: 'Regex or text to find' },
+  path: { type: 'string', description: 'Folder or file, project by default' },
+  include: { type: 'string', description: 'Glob filter, e.g. "*.js"' },
+  type: { type: 'string', description: 'Type, e.g. "js", "ts", "py"' },
+  literal: { type: 'boolean', description: 'Match plain text' },
+  case_sensitive: { type: 'boolean', description: 'Case-sensitive, default true' },
+  multiline: { type: 'boolean', description: 'Match across lines' },
+  output_mode: { type: 'string', enum: ['content', 'files', 'count'], description: 'content, files or count' },
+  context: { type: 'integer', description: 'Context lines 0–3' },
+  limit: { type: 'integer', description: 'Max results, 250, max 500' },
+ }, ['pattern']),
+ fn('glob', 'Find files by glob pattern. Skips .git/node_modules and secrets.', {
+  pattern: { type: 'string', description: 'Glob pattern, e.g. "**/*.js"' },
+  path: { type: 'string', description: 'Folder, project by default' },
+  hidden: { type: 'boolean', description: 'Include dotfiles (not secrets)' },
+  no_ignore: { type: 'boolean', description: 'Include .gitignore files' },
+  limit: { type: 'integer', description: 'Max files, 100, max 500' },
+ }, ['pattern']),
  fn('git', 'Run git in the project folder, for example ["status"], ["switch", "-c", "feature/dark-theme"], ["commit", "-m", "…"], ["log", "--oneline", "-10"]. For a project, as the instructions on Git and branches say: a branch of its own for each feature or fix, each checked step committed there; a repository started only after the user said yes to it; finished branches merged into the main branch only for a release, offered with ask_user and done on the user\'s yes; never push, clone or install Git unless the user says so. Stage only this task\'s own changes, preserving pre-existing edits and other agents\' work.', {
   args: { type: 'array', items: { type: 'string' }, description: 'Arguments after the word git, one per item' },
   description: PURPOSE('git command'),
@@ -866,6 +885,12 @@ function needsApproval(name, args, { mode, cwd, attached = [], apart = null, pan
   case 'read_file':
   case 'pdf_pages': return ask && !inside(cwd, args.path || '.') && !attachedFile(pdfs, cwd, args.path);
   case 'list_files': return ask && !inside(cwd, args.path || '.');
+  case 'grep':
+  case 'glob': {
+   const rawPath = args?.path;
+   const target = rawPath === undefined || rawPath === null || (typeof rawPath === 'string' && !rawPath.trim()) ? '.' : rawPath;
+   return ask && (typeof target !== 'string' || !inside(cwd, target));
+  }
   case 'write_file':
   case 'write_office':
   case 'edit_file': return ask || !inside(cwd, args.path);
@@ -897,7 +922,7 @@ function needsApproval(name, args, { mode, cwd, attached = [], apart = null, pan
 
 // An ASK exception is a tool kind, never a change of mode. Shell and git match the exact request and working folder;
 // file writes stay in the project (or at the one outside file). Sensitive browser actions still ask every time.
-const ALWAYS_READ = new Set(['read_file', 'list_files', 'pdf_pages', 'web_search', 'fetch_url', 'find_media', 'show_pictures']);
+const ALWAYS_READ = new Set(['read_file', 'list_files', 'grep', 'glob', 'pdf_pages', 'web_search', 'fetch_url', 'find_media', 'show_pictures']);
 function approvalRule(name, args, { cwd = '', apart = null, panel = null } = {}) {
  const rule = (scope = '', hint = 'kind') => ({ key: JSON.stringify([name, scope]), hint: I18n.t(`approve.always.${hint}`) });
  const pathScope = shown => {
@@ -986,6 +1011,8 @@ function describe(name, args, cwd, apart = null, panel = null) {
   case 'read_file': return { kind: 'file', title: I18n.t('approve.read'), effect: 'read', places: [file] };
   case 'pdf_pages': return { kind: 'file', title: I18n.t('approve.pdf'), effect: 'read', places: [file] };
   case 'list_files': return { kind: 'file', title: I18n.t('approve.list'), effect: 'read', places: [place(args.path || '.', cwd)] };
+  case 'grep':
+  case 'glob': return { kind: 'file', title: I18n.t(`approve.${name}`), effect: 'read', places: [place(args.path || '.', cwd)], quote: `“${String(args.pattern || '')}”` };
   case 'video_frames': return args.save_to
    ? { kind: 'file', title: I18n.t('approve.frames'), effect: 'change', places: [file, place(args.save_to, cwd)] }
    : { kind: 'file', title: I18n.t('approve.video'), effect: 'read', places: [file] };
@@ -1141,12 +1168,26 @@ async function lookup(text, id, cwd) {
  return { results, error };
 }
 
-async function search(query, id, cwd) {
+function searchMeta(outcome, scope, shown, extra = {}) {
+ if (!outcome) return;
+ outcome.notDone = false;
+ outcome.meta = {
+  kind: 'search', scope, shown, empty: shown === 0, cancelled: false, timedOut: false,
+  incomplete: false, limited: false, partial: false, worked: true, ...extra,
+ };
+}
+
+async function search(query, id, cwd, outcome = null) {
  const text = String(query || '').trim();
  if (!text) return 'Error: query is empty';
  const { results, error } = await lookup(text, id, cwd);
- if (!results.length) return error ? `Error: ${error}` : `Nothing was found for ${text}`;
- return results.slice(0, SEARCH_RESULTS).map((item, k) => `${k + 1}. ${item.title}\n${item.url}${item.snippet ? `\n${item.snippet}` : ''}`).join('\n\n');
+ if (!results.length) {
+  if (!error) searchMeta(outcome, 'web', 0);
+  return error ? `Error: ${error}` : `Nothing was found for ${text}`;
+ }
+ const shown = Math.min(results.length, SEARCH_RESULTS);
+ searchMeta(outcome, 'web', shown);
+ return results.slice(0, shown).map((item, k) => `${k + 1}. ${item.title}\n${item.url}${item.snippet ? `\n${item.snippet}` : ''}`).join('\n\n');
 }
 
 // Pictures as Bing's image search lists them: every result carries, in one attribute, the page it is from, its
@@ -1197,7 +1238,7 @@ function videoResults(html) {
 const linkName = text => clean(String(text || '')).replace(/\[/g, '(').replace(/\]/g, ')').replace(/\n/g, ' ');
 const linkAddress = url => String(url || '').replace(/\(/g, '%28').replace(/\)/g, '%29').replace(/\s/g, '%20');
 
-async function media(args, id, cwd) {
+async function media(args, id, cwd, outcome = null) {
  const text = String(args.query || '').trim(), count = Math.min(MEDIA.max, Math.max(1, Math.round(Number(args.count)) || MEDIA.count));
  if (!text) return 'Error: query is empty';
  const q = encodeURIComponent(text);
@@ -1210,10 +1251,14 @@ async function media(args, id, cwd) {
    const { results } = await lookup(`${text} site:youtube.com`, id, cwd);
    found = results.map(item => ({ id: YOUTUBE_ID.exec(item.url)?.[1] || '', title: item.title.replace(/\s*[-–|]\s*YouTube$/i, ''), by: '', time: '', views: '', when: '' })).filter(item => item.id);
   }
-  if (!found.length) return result.error ? `Error: ${result.error}` : `No videos were found for ${text}`;
+  if (!found.length) {
+   if (!result.error) searchMeta(outcome, 'media', 0);
+   return result.error ? `Error: ${result.error}` : `No videos were found for ${text}`;
+  }
   // Every line is ready to copy and nothing else looks like one: how much a video was watched and when it came
   // out stand apart, after the lines.
   const videos = found.slice(0, count), watched = videos.map(video => [video.views, video.when].filter(Boolean).join(', '));
+  searchMeta(outcome, 'media', videos.length);
   return [
    `Videos for “${text}”, one on a line: its name, who made it and how long it is. To show a video, copy its line into the answer exactly as it is, alone on a line.`,
    videos.map(video => `[${linkName([video.title, video.by, video.time].filter(Boolean).join(' · '))}](https://www.youtube.com/watch?v=${video.id})`).join('\n'),
@@ -1222,14 +1267,19 @@ async function media(args, id, cwd) {
  }
  const result = await bridge.run(id, 'fetch_url', { url: `https://www.bing.com/images/search?q=${q}&form=HDRSC3` }, cwd);
  const found = result.error || !result.text ? [] : pictureResults(result.text);
- if (!found.length) return result.error ? `Error: ${result.error}` : `No pictures were found for ${text}`;
+ if (!found.length) {
+  if (!result.error) searchMeta(outcome, 'media', 0);
+  return result.error ? `Error: ${result.error}` : `No pictures were found for ${text}`;
+ }
+ const shown = found.slice(0, count);
+ searchMeta(outcome, 'media', shown.length);
  return [
   `Pictures for “${text}”, one on a line: its name, its address and the page it is from. To show pictures, copy the lines you choose into the answer exactly as they are, one under another with nothing between them.`,
-  found.slice(0, count).map(picture => `[![${linkName(picture.title)}](${previewAt(picture.preview, MEDIA.preview)})](${linkAddress(picture.page)})`).join('\n'),
+  shown.map(picture => `[![${linkName(picture.title)}](${previewAt(picture.preview, MEDIA.preview)})](${linkAddress(picture.page)})`).join('\n'),
  ].join('\n\n');
 }
 
-function format(name, args, result) {
+function format(name, args, result, outcome = null) {
  if (result?.error) return `Error: ${result.error}`;
  switch (name) {
   case SHELL.tool: {
@@ -1264,7 +1314,24 @@ function format(name, args, result) {
    return `${result.created ? 'Created' : 'Rewrote'} ${result.path}${details ? ` (${details})` : ''}`;
   }
   case 'edit_file': return `Edited ${result.path}, ${result.replaced} ${result.replaced === 1 ? 'place' : 'places'} changed`;
-  case 'list_files': return `${result.path}\n${result.text || '(empty folder)'}${result.more ? '\n[More entries not shown. List a subfolder.]' : ''}`;
+  case 'list_files': if (outcome) outcome.notDone = false; return `${result.path}\n${result.text || '(empty folder)'}${result.more ? '\n[More entries not shown. List a subfolder.]' : ''}`;
+  case 'grep':
+  case 'glob': {
+   const shown = Number.isFinite(Number(result.shown)) ? Number(result.shown) : 0;
+   const cancelled = result.cancelled === true || result.status === 'cancelled';
+   const timedOut = result.timedOut === true || result.reason === 'timeout';
+   const incomplete = result.incomplete === true || result.status === 'partial';
+   const notDone = cancelled || (timedOut && shown === 0);
+   const worked = !notDone && !(incomplete && shown === 0);
+   if (outcome) {
+    outcome.notDone = notDone;
+    outcome.meta = {
+     kind: 'search', scope: 'local', shown, empty: typeof result.empty === 'boolean' ? result.empty : (shown === 0 && !cancelled && !timedOut && !incomplete),
+     cancelled, timedOut, incomplete, partial: incomplete || timedOut, reason: result.reason || '', worked,
+    };
+   }
+   return result.text || '(no matches)';
+  }
   case 'video_frames': return frames(result);
   case 'pdf_pages': return pages(result);
   default: return JSON.stringify(result);
@@ -1319,16 +1386,22 @@ async function browser(name, args, id, cwd, apart, panel = null) {
 }
 
 let env = null;
+let ripgrepAvailable = null;
+const BASE_SCHEMAS = SCHEMAS
+ .filter(tool => (tool.function.name !== 'calendar' || !!window.openghost?.calendar)
+ && (tool.function.name !== 'mcp_manage' || !!window.openghost?.mcp)
+ && (tool.function.name !== 'plugin_manage' || !!window.openghost?.plugins));
 
 window.AgentTools = {
  runs,
  available: !!bridge,
  // Full agent toolset in both main and quick chat windows (including built-in browser).
- // The calendar's tool only where the app keeps a calendar (desktop/calendar.js); mcp_manage only where MCP is present.
- schemas: SCHEMAS
-  .filter(tool => (tool.function.name !== 'calendar' || !!window.openghost?.calendar)
-  && (tool.function.name !== 'mcp_manage' || !!window.openghost?.mcp)
-  && (tool.function.name !== 'plugin_manage' || !!window.openghost?.plugins)),
+ // Hide grep/glob automatically when ripgrep is not available on this machine.
+ get schemas() {
+  return ripgrepAvailable === false
+   ? BASE_SCHEMAS.filter(tool => tool.function.name !== 'grep' && tool.function.name !== 'glob')
+   : BASE_SCHEMAS;
+ },
  mcpSchemas: () => window.MCP?.available ? window.MCP.schemas() : [],
  modes: MODES,
  needsApproval,
@@ -1342,7 +1415,12 @@ window.AgentTools = {
  },
  inside,
  environment() {
-  env ||= bridge ? bridge.environment().catch(() => null) : Promise.resolve(null);
+  env ||= bridge
+   ? bridge.environment().then(info => {
+    if (info && typeof info.ripgrep === 'boolean') ripgrepAvailable = info.ripgrep;
+    return info;
+   }).catch(() => null)
+   : Promise.resolve(null);
   return env;
  },
  // The project's own instructions for agents, AGENTS.md in its folder, as the file stands now; null when there is none.
@@ -1364,15 +1442,15 @@ window.AgentTools = {
  },
  ports: () => bridge?.ports ? bridge.ports().catch(() => []) : Promise.resolve([]),
  // `apart`: the agent works in a browser tab of its own (a mini chat's).
- async run(name, args, { id, cwd, apart = null, panel = null }) {
+ async run(name, args, { id, cwd, apart = null, panel = null, outcome = null }) {
   if (window.MCP?.isTool?.(name)) return window.MCP.call(id, name, args);
   if (!bridge) return 'Error: tools are only available in the desktop app';
   if (name.startsWith('browser_')) return browser(name, args, id, cwd, apart, panel);
-  if (name === 'web_search') return search(args.query, id, cwd);
-  if (name === 'find_media') return media(args, id, cwd);
+  if (name === 'web_search') return search(args.query, id, cwd, outcome);
+  if (name === 'find_media') return media(args, id, cwd, outcome);
   const payload = name === 'write_office' ? { ...(args || {}), lang: args?.lang || window.I18n?.lang || 'en' } : args;
   const result = await bridge.run(id, name, payload, cwd);
-  return name === 'fetch_url' ? page(result, args.start) : format(name, args, result);
+  return name === 'fetch_url' ? page(result, args.start) : format(name, args, result, outcome);
  },
  // The agent does not wait for this command any more: its time to wait no longer ends it (desktop/tools.js).
  background(id) {

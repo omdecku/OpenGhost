@@ -3168,14 +3168,16 @@ class Chat {
 
  // What a step did, for the plan's proofs: that something was done and how the last check ended (agent-plan.js), and
  // what the app itself sees of it, for the step to be closed on (plan-proof.js). Whether it counts as work done.
- proveStep(conv, name, rawArgs, output) {
+ proveStep(conv, name, rawArgs, output, outcome = null) {
   // A command gone on in the background has shown nothing yet: it is proved once it has ended (keepRunning).
   if (output === TOOL_NOTES.background || output === TOOL_NOTES.backgroundCall) return false;
-  const worked = !/^Error\b/.test(output) && !UNDONE.has(output);
+  const meta = outcome?.meta && typeof outcome.meta === 'object' ? outcome.meta : null;
+  const undone = outcome && typeof outcome.notDone === 'boolean' ? outcome.notDone : UNDONE.has(output);
+  const worked = meta && typeof meta.worked === 'boolean' ? meta.worked : !/^Error\b/.test(output) && !undone;
   const saw = AgentPlan.saw(conv, { name, shell: name === AgentTools.shell, args: rawArgs, output, worked });
   if (this.planWatch(conv)) {
    const cwd = this.cwd(conv);
-   PlanProof.note(conv, PlanProof.read(name, rawArgs, output, { place: shown => AgentTools.place(cwd, shown), worked, shell: AgentTools.shell, check: AgentPlan.PLAN.check }));
+   PlanProof.note(conv, PlanProof.read(name, rawArgs, output, { place: shown => AgentTools.place(cwd, shown), worked, shell: AgentTools.shell, check: AgentPlan.PLAN.check, meta }));
   }
   return saw;
  }
@@ -3267,13 +3269,14 @@ class Chat {
    let told = false;
    if (calls.length && this.prepareHelperBatch) await this.prepareHelperBatch(conv, turn, calls);
    for (const call of calls) {
+    const outcome = {};
     const result = turn.controller.signal.aborted ? TOOL_NOTES.cancelled
      : this.heldForMessage(turn, call.function.name) ? TOOL_NOTES.notDone
-     : await this.useTool(conv, turn, part.view, call);
+     : await this.useTool(conv, turn, part.view, call, outcome);
     const output = await this.ruleAfter(conv, turn, turn.ruleSteps?.get(call.id), typeof result === 'string' ? result : result.text);
     part.entry.steps.push({ role: 'tool', tool_call_id: call.id, content: output });
     conv.tokens += Math.ceil(output.length / CONTEXT.chars);
-    if (this.proveStep(conv, call.function.name, call.function.arguments, output)) turn.work = (turn.work || 0) + 1;
+    if (this.proveStep(conv, call.function.name, call.function.arguments, output, outcome)) turn.work = (turn.work || 0) + 1;
     if (result.images?.length) images.push(...result.images);
     told ||= FOR_MESSAGE.has(output);
    }
@@ -4833,7 +4836,7 @@ class Chat {
   this.rules(conv, turn, 'Notification', { extra: { message: String(message || ''), notification_type: type, title: 'OpenGhost' }, notification_type: type, message: String(message || '') }).catch(() => {});
  }
 
- async useTool(conv, turn, view, call) {
+ async useTool(conv, turn, view, call, outcome = null) {
   const name = call.function.name, cwd = this.cwd(conv);
   let args;
   try {
@@ -4853,7 +4856,7 @@ class Chat {
    const id = turn.tool = `${conv.id}-${++this.tools}`;
    turn.toolName = name;
    const stopped = new Promise(resolve => turn.controller.signal.addEventListener('abort', () => resolve(TOOL_NOTES.cancelled), { once: true }));
-   try { return await Promise.race([AgentTools.run(name, args, { id, cwd }), stopped]); }
+   try { return await Promise.race([AgentTools.run(name, args, { id, cwd, outcome }), stopped]); }
    catch (error) { return `Error: ${error.message}`; }
    finally { turn.tool = ''; turn.toolName = ''; }
   }
@@ -4986,7 +4989,7 @@ class Chat {
   try {
    if (shared) return await this.runShared(conv, turn, view, { name, args, id, cwd, apart, shared, stopped });
    if (!handed) {
-    const running = AgentTools.run(name, args, { id, cwd, apart, panel });
+    const running = AgentTools.run(name, args, { id, cwd, apart, panel, outcome });
     const done = await Promise.race([running, stopped]);
     if (done === TOOL_NOTES.cut && goesOn(name)) return this.keepRunning(conv, { id, name, args, running });
     // A change made to a file is shown a moment under the ghost's line, then folds away (agent-line.js).

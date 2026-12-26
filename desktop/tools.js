@@ -9,6 +9,9 @@ const Media = require('./media');
 const Pdf = require('./pdf');
 const Office = require('./office');
 const Browser = require('./browser');
+const Plugins = require('./plugins');
+const Rules = require('./rules');
+const Search = require('./search');
 
 const OUTPUT = { head: 12000, tail: 18000 };
 const TIMEOUT = { shell: 120, max: 900, git: 120, fetch: 30, probe: 10, background: 3600 };
@@ -17,6 +20,8 @@ const READ = { lines: 2000, chars: 200000, max: 20 * 1024 * 1024 };
 const FETCH_BYTES = 5 * 1024 * 1024;
 const LIST = { depth: 2, max: 6, entries: 400 };
 const HEAVY = new Set(['node_modules', '.git', '__pycache__', '.venv', 'venv', '.next', '.nuxt', '.cache', '.idea', '.vs', '.gradle', 'target', 'dist', 'build', 'bin', 'obj', 'coverage']);
+const PROTECTED_PATH = Search.PROTECTED_PATH;
+const isProtectedPath = Search.isProtectedPath;
 const IDENTITY = new Set(['commit', 'merge', 'rebase', 'cherry-pick', 'revert', 'tag', 'stash', 'am', 'pull']);
 
 // The agent's shell follows the computer: PowerShell on Windows, zsh on a Mac, bash on Linux.
@@ -177,7 +182,11 @@ const pathKey = file => {
  const full = path.normalize(file).replace(/^\\\\[?.]\\UNC\\/i, '\\\\').replace(/^\\\\[?.]\\/, '');
  return process.platform === 'linux' ? full : full.toLowerCase();
 };
-const within = (file, root) => file === root || file.startsWith(root + path.sep);
+const within = (file, root) => {
+ if (!file || !root) return false;
+ if (file === root) return true;
+ return file.startsWith(root.endsWith(path.sep) ? root : `${root}${path.sep}`);
+};
 // Resolve existing parents too, so a new file through a junction/symlink is checked against its real destination.
 function physical(file) {
  let parent = path.resolve(file);
@@ -374,6 +383,283 @@ async function listFiles(id, { path: dir = '.', depth }, cwd) {
  }
  await walk(root, 1, '').catch(error => { throw Object.assign(error, { file: dir }); });
  return { path: root, text: lines.join('\n'), more, count };
+}
+
+function searchPathArg(value) {
+ return value === undefined || value === null || (typeof value === 'string' && !value.trim()) ? '.' : value;
+}
+
+// Project/user rules that unconditionally deny a folder apply to recursive search by excluding that subtree
+// before an engine reads it: the rule is evaluated on the search root by the renderer, so main has to carry
+// the same deny boundary down into the search itself.
+function actionNames(action) {
+ if (action === 'grep') return ['Grep', 'grep'];
+ if (action === 'glob') return ['Glob', 'glob'];
+ return ['Grep', 'Glob', 'grep', 'glob'];
+}
+
+function ruleMatchesTools(matcher, action = '') {
+ const m = String(matcher ?? '').trim();
+ if (!m || m === '*') return true;
+ const names = actionNames(action);
+ if (/^[A-Za-z0-9_\- ,|]+$/.test(m)) {
+  const list = m.split(/[|,]/).map(part => part.trim()).filter(Boolean);
+  return names.some(name => list.includes(name));
+ }
+ try { const re = new RegExp(m); return names.some(name => re.test(name)); } catch { return false; }
+}
+
+// Claude Code's handler `if: "Tool(glob)"` is about the real tool name and path. A path pattern would have to be
+// evaluated for every child during a recursive search; main cannot promise that, so it restricts the broad search.
+function ccIfMatch(ccIf, action) {
+ if (ccIf === undefined || ccIf === null || ccIf === '') return { applies: true, unsupported: false };
+ const m = String(ccIf).trim().match(/^([A-Za-z_][\w]*)(?:\((.*)\))?$/);
+ if (!m) return { applies: false, unsupported: false };
+ if (!actionNames(action).includes(m[1])) return { applies: false, unsupported: false };
+ const pattern = m[2];
+ if (pattern === undefined || pattern === '' || pattern === '*') return { applies: true, unsupported: false };
+ return { applies: true, unsupported: true };
+}
+
+function ruleFolderValue(value, cwd) {
+ let text = String(value ?? '').trim().replace(/^['"]|['"]$/g, '');
+ if (!text) return '';
+ if (text === '~') text = os.homedir();
+ else if (/^~[\\/]/.test(text)) text = path.join(os.homedir(), text.slice(2));
+ if (!path.isAbsolute(text)) text = path.resolve(cwd || process.cwd(), text);
+ return path.normalize(text);
+}
+
+// Match rules.js::inFolder (case-insensitive on all platforms).
+const folderKey = folder => path.resolve(folder).toLowerCase();
+const folderInside = (file, root) => within(folderKey(file), folderKey(root));
+
+const ABSENT_SEARCH_FIELDS = new Set(['command', 'site', 'url', 'query', 'content', 'element']);
+// Match rules.js::globRe so `matches` conditions evaluate identically on search tool names and absent fields.
+const ruleGlobRe = (pattern, whole = true) => new RegExp(`${whole ? '^' : ''}${String(pattern).replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*\*/g, '\u0000').replace(/\*/g, '[^]*').replace(/\u0000/g, '[^]*').replace(/\?/g, '.')}${whole ? '$' : ''}`, 'i');
+function evalTextCondition(condition, value) {
+ const str = String(value ?? '');
+ const want = String(condition?.value ?? '');
+ const a = str.toLowerCase(), b = want.toLowerCase();
+ switch (condition?.op) {
+  case 'is': return { ok: true, match: a === b };
+  case 'isNot': return { ok: true, match: a !== b };
+  case 'contains': return { ok: true, match: a.includes(b) };
+  case 'notContains': return { ok: true, match: !a.includes(b) };
+  case 'startsWith': return { ok: true, match: a.startsWith(b) };
+  case 'endsWith': return { ok: true, match: a.endsWith(b) };
+  case 'matches': return { ok: true, match: ruleGlobRe(want, true).test(str) || ruleGlobRe(want, false).test(str) };
+  case 'regex': try { return { ok: true, match: new RegExp(want, 'i').test(str) }; } catch { return { ok: true, match: false }; }
+  case 'inFolder': return { ok: true, match: false };
+  case 'isOn': return { ok: true, match: str === 'true' };
+  default: return { ok: false, match: false };
+ }
+}
+
+function extractDenyPolicy(rules, cwd, action = '', { risky = false } = {}) {
+ const folders = [];
+ let all = false, unsupported = false;
+ for (const rule of Array.isArray(rules) ? rules : []) {
+  if (!rule || rule.on === false) continue;
+  if (rule.event !== 'PreToolUse' && rule.event !== 'PermissionRequest') continue;
+  if (!Array.isArray(rule.then) || !rule.then.some(item => item && item.type === 'deny')) continue;
+  if (rule.matcher && !ruleMatchesTools(rule.matcher, action)) continue;
+  const cc = ccIfMatch(rule.ccIf, action);
+  if (!cc.applies) continue;
+  if (cc.unsupported) { unsupported = true; continue; }
+  const conditions = Array.isArray(rule.if) ? rule.if : [];
+  if (!conditions.length) { all = true; continue; }
+  let current = null, usable = true, inapplicable = false, matchedNonPath = false;
+  for (const condition of conditions) {
+   if (!condition || !condition.field) { usable = false; break; }
+   if (condition.field === 'tool') {
+    const res = evalTextCondition(condition, action);
+    if (!res.ok) { usable = false; break; }
+    if (!res.match) { inapplicable = true; break; }
+    matchedNonPath = true;
+    continue;
+   }
+   if (condition.field === 'risky') {
+    const res = evalTextCondition(condition, risky ? 'true' : 'false');
+    if (!res.ok) { usable = false; break; }
+    if (!res.match) { inapplicable = true; break; }
+    matchedNonPath = true;
+    continue;
+   }
+   if (ABSENT_SEARCH_FIELDS.has(condition.field)) {
+    const res = evalTextCondition(condition, '');
+    if (!res.ok) { usable = false; break; }
+    if (!res.match) { inapplicable = true; break; }
+    matchedNonPath = true;
+    continue;
+   }
+   if (condition.field !== 'path' || condition.op !== 'inFolder') { usable = false; break; }
+   const folder = ruleFolderValue(condition.value, cwd);
+   if (!folder) { usable = false; break; }
+   if (!current) current = folder;
+   else if (folderInside(folder, current)) current = folder;
+   else if (!folderInside(current, folder)) { usable = false; break; }
+  }
+  if (inapplicable) continue;
+  if (usable && current) folders.push(current);
+  else if (usable && matchedNonPath) all = true;
+  else if (!usable) unsupported = true;
+ }
+ const byKey = new Map();
+ for (const folder of folders) {
+  const key = folderKey(folder);
+  if (!byKey.has(key)) byKey.set(key, folder);
+ }
+ const unique = [...byKey.values()];
+ const roots = unique.filter((item, index) => !unique.some((other, at) => at !== index
+  && folderKey(other) !== folderKey(item) && folderInside(item, other)));
+ return { folders: roots, all, unsupported };
+}
+
+function pluginDenyRules(state) {
+ const out = [];
+ const got = Plugins.allowedHooks?.();
+ if (got && got.ok === false) { if (state) state.unsupported = true; return out; }
+ for (const hooks of got?.hooks || []) {
+  for (const event of ['PreToolUse', 'PermissionRequest']) {
+   for (const group of Array.isArray(hooks?.[event]) ? hooks[event] : []) {
+    for (const handler of Array.isArray(group?.hooks) ? group.hooks : []) {
+     if (!handler || typeof handler !== 'object') continue;
+     out.push({
+      on: true, event,
+      ...(group.matcher ? { matcher: String(group.matcher) } : {}),
+      ...(handler.if ? { ccIf: String(handler.if) } : {}),
+      if: [], then: [handler],
+     });
+    }
+   }
+  }
+ }
+ return out;
+}
+
+function ruleDenyPolicy(cwd, action = '', options = {}) {
+ const rules = [], state = { unsupported: false };
+ try {
+  const user = Rules.read();
+  if (user?.error) state.unsupported = true;
+  else if (Array.isArray(user?.rules)) rules.push(...user.rules);
+ } catch { state.unsupported = true; }
+ if (typeof cwd === 'string' && path.isAbsolute(cwd)) {
+  try {
+   const proj = Rules.project(cwd);
+   if (proj?.error || proj?.trustError) state.unsupported = true;
+   else if (proj?.trusted && Array.isArray(proj.rules)) rules.push(...proj.rules);
+  } catch { state.unsupported = true; }
+ }
+ try { rules.push(...pluginDenyRules(state)); } catch { state.unsupported = true; }
+ const policy = extractDenyPolicy(rules, cwd, action, options);
+ return { ...policy, unsupported: policy.unsupported || state.unsupported };
+}
+
+function canonicalFolders(folders) {
+ const out = [];
+ for (const folder of folders || []) {
+  try {
+   const real = physical(folder);
+   if (real && !out.some(item => pathKey(item) === pathKey(real))) out.push(real);
+  } catch {}
+ }
+ return out;
+}
+
+// The one scope decision main hands to every recursive search: private app data, other chats and denied
+// folders cannot be reached through a permitted parent. Both names of an object (logical and real) are kept.
+function searchScope(cwd, action = '', options = {}) {
+ const policy = ruleDenyPolicy(cwd, action, options);
+ let root = '', rootReal = '', chatsReal = '';
+ try {
+  root = privateRoot();
+  rootReal = physical(root);
+ } catch {}
+ try { chatsReal = physical(CHATS); } catch {}
+ return {
+  cwd,
+  denyFolders: policy.folders,
+  denyFoldersReal: canonicalFolders(policy.folders),
+  denyAll: policy.all,
+  denyUnsupported: policy.unsupported,
+  privateRoot: root,
+  privateRootReal: rootReal,
+  chatsRoot: CHATS,
+  chatsRootReal: chatsReal,
+  ownChat: inChats(cwd) ? path.relative(CHATS, cwd).split(path.sep)[0] : null,
+ };
+}
+
+function searchContext(cwd, targetDir, targetFile, signal, action = '', scope = null) {
+ return {
+  cwd, targetDir, targetFile,
+  HEAVY, isProtectedPath, physical, within, pathKey, kill, env: ENV, signal,
+  scope: scope || searchScope(cwd, action),
+ };
+}
+
+const CANCELLED_SEARCH = Object.freeze({ text: '(Search cancelled.)', status: 'cancelled', reason: 'cancelled', shown: 0, hasMore: false, total: null, empty: false, cancelled: true, timedOut: false, incomplete: false, truncated: false });
+
+async function searchTarget(cwd, given, action) {
+ const full = resolvePath(cwd, searchPathArg(given.path));
+ let risky = isProtectedPath(full);
+ if (!risky) {
+  try {
+   const real = physical(full), root = physical(resolvePath(cwd, '.'));
+   risky = isProtectedPath(real) || (!!root && !within(pathKey(real), pathKey(root)));
+  } catch { risky = true; }
+ }
+ const scope = searchScope(cwd, action, { risky });
+ if (!Search.withinScope(full, scope, { physical, within, pathKey })) {
+  return { error: 'This path is outside the allowed search scope.' };
+ }
+ return { full, scope };
+}
+
+async function grepTool(id, params, cwd, extSignal = null) {
+ const run = async signal => {
+  if (signal.aborted) return { ...CANCELLED_SEARCH };
+  const given = params && typeof params === 'object' ? params : {};
+  const target = await searchTarget(cwd, given, 'grep');
+  if (target.error) return target;
+  const full = target.full;
+  if (target.scope.denyUnsupported) {
+   return { error: 'This folder has rules that cannot be applied to a search. Check project rules or trust settings.' };
+  }
+  if (signal.aborted) return { ...CANCELLED_SEARCH };
+  const stat = await fs.promises.stat(full).catch(error => { throw Object.assign(error, { file: given.path || '.' }); });
+  if (signal.aborted) return { ...CANCELLED_SEARCH };
+  if (!stat.isDirectory() && !stat.isFile()) return { error: `${given.path || '.'} is not a file or folder` };
+  if (given.multiline === true && stat.isFile() && stat.size > Search.DEFAULTS.maxFileBytes) {
+   const limit = Search.DEFAULTS.maxFileBytes / (1024 * 1024);
+   return { error: `${given.path || '.'} exceeds the ${limit} MiB multiline search limit.` };
+  }
+  const targetDir = stat.isDirectory() ? full : path.dirname(full);
+  const targetFile = stat.isDirectory() ? null : full;
+  return Search.grepFiles(given, await searchContext(cwd, targetDir, targetFile, signal, 'grep', target.scope));
+ };
+ return extSignal ? run(extSignal) : cancellable(id, run);
+}
+
+async function globTool(id, params, cwd, extSignal = null) {
+ const run = async signal => {
+  if (signal.aborted) return { ...CANCELLED_SEARCH };
+  const given = params && typeof params === 'object' ? params : {};
+  const target = await searchTarget(cwd, given, 'glob');
+  if (target.error) return target;
+  const full = target.full;
+  if (target.scope.denyUnsupported) {
+   return { error: 'This folder has rules that cannot be applied to a search. Check project rules or trust settings.' };
+  }
+  if (signal.aborted) return { ...CANCELLED_SEARCH };
+  const stat = await fs.promises.stat(full).catch(error => { throw Object.assign(error, { file: given.path || '.' }); });
+  if (signal.aborted) return { ...CANCELLED_SEARCH };
+  if (!stat.isDirectory()) return { error: `${given.path || '.'} is not a folder` };
+  return Search.globFiles(given, await searchContext(cwd, full, null, signal, 'glob', target.scope));
+ };
+ return extSignal ? run(extSignal) : cancellable(id, run);
 }
 
 async function hasIdentity(cwd) {
@@ -604,6 +890,8 @@ const TOOLS = {
  write_office: writeOffice,
  edit_file: editFile,
  list_files: listFiles,
+ grep: grepTool,
+ glob: globTool,
  git: runGit,
  fetch_url: fetchUrl,
 };
@@ -630,17 +918,26 @@ async function workingFolder(cwd) {
 async function runTool(id, name, args, cwd, sender) {
  const browser = name.startsWith('browser_'), tool = TOOLS[name], params = args && typeof args === 'object' ? args : {};
  if (!browser && !tool) return { error: `Unknown tool ${name}` };
+ const key = String(id || '');
  // Known from here on: a command can be sent to the background before it has started.
- if (name === SYSTEM.tool) live.set(String(id || ''), {});
+ if (name === SYSTEM.tool) live.set(key, {});
  const files = name === 'browser_upload' || (name === 'browser_screenshot' && params.save_to !== undefined);
  try {
+  if (name === 'grep' || name === 'glob') {
+   return await cancellable(key, async signal => {
+    if (signal.aborted) return { ...CANCELLED_SEARCH };
+    await workingFolder(cwd);
+    if (signal.aborted) return { ...CANCELLED_SEARCH };
+    return tool(key, params, cwd, signal);
+   });
+  }
   if (!browser || files) await workingFolder(cwd);
-  if (browser) return await cancellable(String(id || ''), signal => Browser.run(name, params, sender, signal, files ? { file: given => browserFile(cwd, given) } : null));
-  return await tool(String(id || ''), params, cwd);
+  if (browser) return await cancellable(key, signal => Browser.run(name, params, sender, signal, files ? { file: given => browserFile(cwd, given) } : null));
+  return await tool(key, params, cwd);
  } catch (error) {
   return { error: explain(error, error.file) };
  } finally {
-  live.delete(String(id || ''));
+  live.delete(key);
  }
 }
 
@@ -654,11 +951,12 @@ function cancelAll() {
 }
 
 async function environment() {
- const [found, gitVersion] = await Promise.all([detectShell(), detectGit()]);
+ const [found, gitVersion, rgPath] = await Promise.all([detectShell(), detectGit(), Search.findRipgrep()]);
  return {
   os: `${SYSTEM.os} ${os.release()}`,
   shell: `${found.name} ${found.version}`,
   git: gitVersion,
+  ripgrep: !!rgPath,
   home: os.homedir(),
   user: os.userInfo().username,
   // Where the user's own folders really are: Windows may keep them in OneDrive, under names in its language.
@@ -697,4 +995,4 @@ async function release(dir) {
  return fs.promises.rmdir(dir).then(() => true, () => false);
 }
 
-module.exports = { runTool, cancel, background, cancelAll, environment, guide, release, mark, changed, changes, ports, CHATS, pageRequest };
+module.exports = { runTool, cancel, background, cancelAll, environment, guide, release, mark, changed, changes, ports, CHATS, pageRequest, HEAVY, PROTECTED_PATH, isProtectedPath, physical, within, pathKey, kill, isBinary, searchScope, extractDenyPolicy };
